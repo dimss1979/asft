@@ -113,7 +113,7 @@ gateway gw NODE01_KEY
 
 Replace the placeholders with keys from `./asft -g`. The placeholders are not valid keys and are rejected.
 
-Debug logging is intended for troubleshooting and should stay `debug 0` in normal operation. When enabled, each successful key exchange logs a short session ID derived from the public key-exchange transcript (both nonces and both public keys), so the gateway and node logs can be correlated. The ID is not derived from the session key and does not expose key material.
+Debug logging is intended for troubleshooting and should stay `debug 0` in normal operation. When enabled, each successful key exchange logs a short session ID derived from the public key-exchange transcript (both public keys), so the gateway and node logs can be correlated. The ID is not derived from the session key and does not expose key material.
 
 * `NETWORK_KEY` is the same in every file.
 * `NODE01_KEY` is the same in the gateway's `node node01` line and in node01's `gateway` line.
@@ -319,12 +319,13 @@ This is very helpful with slow communication channels.
 
 ### Packets
 
-Only two packet lengths appear on the line:
+Only three packet lengths appear on the line:
 
-| Packet | Length | Carries |
-|--------|--------|---------|
-| Long   | 108 bytes | file fragment (100 bytes) and flags |
-| Short  | 8 bytes   | flags only |
+| Packet       | Length  | Carries |
+|--------------|---------|---------|
+| Long         | 108 bytes | file fragment (100 bytes) and flags |
+| Short        | 8 bytes   | flags only |
+| Key exchange | 68 bytes  | encrypted X448 public key and MAC |
 
 Data packets have this layout:
 
@@ -335,20 +336,22 @@ Data packets have this layout:
 | flags   | 1 byte  | |
 | data    | 100 bytes | long packets only |
 
-Key exchange packets (see below) are also 108 bytes long, so they look like long data packets.
-Each packet is sent in a 3-byte frame (a COBS byte and two delimiters), so frames are 111 and 11 bytes long.
+Key exchange packets have a distinct length, so they cannot be confused with data packets.
+Each packet is sent in a 3-byte frame (a COBS byte and two delimiters), so frames are 111, 71 and 11 bytes long.
 
 ### Session key exchange
 
 Packets are protected with a session key, which the gateway and the node establish by an X448 key exchange:
 
-1. The gateway sends an ephemeral X448 public key and a 128-bit random xnonce.
-2. The node answers with its own ephemeral public key and xnonce.
-3. Both sides derive the session key from the X448 shared secret, both public keys and both xnonces.
+1. The gateway sends an ephemeral X448 public key, encrypted and authenticated.
+2. The node answers with its own ephemeral public key, encrypted and authenticated.
+3. Both sides derive the session key from the X448 shared secret and both public keys.
 
-The xnonce is expanded with the per-direction key exchange key through HKDF into the 64-bit ChaCha20 nonce, the ChaCha20 subkey, and the MAC key.
-Both messages are encrypted and authenticated with those keys, so only a holder of the link key can take part.
-The response is bound to the request it answers through the request xnonce and public key.
+A key exchange packet is 56 bytes of X448 public key followed by a 12-byte MAC.
+The public key is encrypted with ChaCha20, using the MAC itself as the 96-bit nonce in the IV; the 32-bit block counter is zero.
+The per-direction key exchange encryption and MAC keys are derived from the link key with HKDF when the crypto context is created.
+The request MAC covers the request public key; the response MAC also covers the request public key, binding the response to the request it answers.
+Only a holder of the link key can build or read a packet.
 The node does not trust a new session key until the first data packet protected with it arrives.
 
 The gateway starts an exchange whenever it has no session key for a node, and right after a successful exchange it sends that node its first data packet.

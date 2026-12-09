@@ -14,13 +14,14 @@
 #define CHACHA_KEY_SIZE 32
 #define CHACHA_IV_SIZE  16
 
+/* IETF ChaCha20 IV layout: 32-bit block counter followed by a 96-bit nonce. */
+#define CHACHA_COUNTER_SIZE 4
+
 /*
- * OpenSSL's ChaCha20 IV is 128 bits: a 64-bit little-endian block counter
- * followed by a 64-bit nonce. Our nonce therefore cannot be longer than
- * 8 bytes, and it starts at byte 8 of the IV.
+ * OpenSSL's ChaCha20 IV is 128 bits: a block counter followed by a nonce.
+ * Data packets put their packet counter in the rightmost nonce byte; the key
+ * exchange uses the standard 32-bit counter plus 96-bit nonce layout.
  */
-#define CHACHA_NONCE_SIZE 8
-#define CHACHA_NONCE_OFFSET 8
 
 /* The packet counter is the only nonce byte (inside the ChaCha20 64-bit nonce) */
 #define COUNTER_MAX      255
@@ -49,8 +50,8 @@
  * Revisit this bound if the deployment uses a buffered/high-latency modem,
  * gives an attacker a high-speed local path to the node, or allows an active
  * jammer to stretch the window across the gateway's retries. The fix in those
- * cases is a small replay cache of request xnonces (or a rate limit), not a
- * larger ring. Even if candidates are churned, no session key is disclosed:
+ * cases is a small replay cache of request public keys (or a rate limit), not
+ * a larger ring. Even if candidates are churned, no session key is disclosed:
  * each response uses a fresh X448 key pair.
  */
 #define KEX_CANDIDATES   10
@@ -64,7 +65,8 @@ struct asft_crypto_ctx {
     uint8_t counter;
     uint8_t msg_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
     uint8_t msg_hdr_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
-    uint8_t kex_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
+    uint8_t kex_enc_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
+    uint8_t kex_mac_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
 
     /*
      * Session key (gateway: established). On the node, new keys are written
@@ -84,7 +86,6 @@ struct asft_crypto_ctx {
     /* Gateway: key exchange request waiting for its response */
     EVP_PKEY *kex_pkey;
     uint8_t kex_pub[ASFT_X448_KEY_LEN];
-    uint8_t kex_xnonce[ASFT_KEY_XNONCE_LEN];
 };
 
 static const char *const msg_key_info[ASFT_MSG_DIR_COUNT] = {
@@ -97,9 +98,14 @@ static const char *const msg_hdr_key_info[ASFT_MSG_DIR_COUNT] = {
     "asft-message-header-key-response",
 };
 
-static const char *const kex_key_info[ASFT_MSG_DIR_COUNT] = {
-    "asft-key-exchange-request",
-    "asft-key-exchange-response",
+static const char *const kex_enc_key_info[ASFT_MSG_DIR_COUNT] = {
+    "asft-key-exchange-encryption-key-request",
+    "asft-key-exchange-encryption-key-response",
+};
+
+static const char *const kex_mac_key_info[ASFT_MSG_DIR_COUNT] = {
+    "asft-key-exchange-mac-key-request",
+    "asft-key-exchange-mac-key-response",
 };
 
 static const char *const pkt_enc_info[ASFT_MSG_DIR_COUNT] = {
@@ -171,12 +177,6 @@ error:
 static void chacha20_iv_counter(unsigned char iv[CHACHA_IV_SIZE], uint8_t counter)
 {
     iv[CHACHA_IV_SIZE - 1] = counter;
-}
-
-/* Build a ChaCha20 IV from an 8-byte nonce. */
-static void chacha20_iv_nonce(unsigned char iv[CHACHA_IV_SIZE], const uint8_t nonce[CHACHA_NONCE_SIZE])
-{
-    memcpy(iv + CHACHA_NONCE_OFFSET, nonce, CHACHA_NONCE_SIZE);
 }
 
 static int chacha20(
@@ -396,10 +396,19 @@ struct asft_crypto_ctx *asft_crypto_ctx_init(const char *key_b64, const char *ne
             goto error;
 
         rv = HKDF(
-            ctx->kex_key[dir], sizeof(ctx->kex_key[dir]),
+            ctx->kex_enc_key[dir], sizeof(ctx->kex_enc_key[dir]),
             key, sizeof(key),
             salt, sizeof(salt),
-            kex_key_info[dir]
+            kex_enc_key_info[dir]
+        );
+        if (rv)
+            goto error;
+
+        rv = HKDF(
+            ctx->kex_mac_key[dir], sizeof(ctx->kex_mac_key[dir]),
+            key, sizeof(key),
+            salt, sizeof(salt),
+            kex_mac_key_info[dir]
         );
         if (rv)
             goto error;
@@ -446,7 +455,8 @@ int asft_crypto_fingerprint(struct asft_crypto_ctx *ctx, char *out, size_t out_l
     }
 
     if (EVP_DigestInit_ex2(mdctx, md, NULL) != 1 ||
-        EVP_DigestUpdate(mdctx, ctx->kex_key, sizeof(ctx->kex_key)) != 1 ||
+        EVP_DigestUpdate(mdctx, ctx->kex_enc_key, sizeof(ctx->kex_enc_key)) != 1 ||
+        EVP_DigestUpdate(mdctx, ctx->kex_mac_key, sizeof(ctx->kex_mac_key)) != 1 ||
         EVP_DigestUpdate(mdctx, ctx->msg_key, sizeof(ctx->msg_key)) != 1 ||
         EVP_DigestUpdate(mdctx, ctx->msg_hdr_key, sizeof(ctx->msg_hdr_key)) != 1 ||
         EVP_DigestFinal_ex(mdctx, digest, &digest_len) != 1) {
@@ -835,47 +845,24 @@ int asft_verify_msg_hdr(
 /*
  * Session key exchange.
  *
- * Both packets carry a fresh 128-bit random xnonce and an ephemeral X448
- * public key (the rest of the packet is zero padding). They are protected
- * with encrypt-then-MAC: HKDF over the per-direction key exchange key
- * (derived from the peer key) salted with the xnonce yields the 64-bit
- * ChaCha20 nonce, the 256-bit ChaCha20 subkey, and the BLAKE2s-MAC key, so
- * only a holder of the peer key can build or read them. The response MAC
- * also covers the request xnonce and public key, binding it to the request.
+ * Both packets carry only an ephemeral X448 public key (56 bytes) and a
+ * 96-bit MAC (12 bytes), so the packet is identified by its length. The
+ * per-direction key exchange encryption and MAC keys are derived from the
+ * link key during context initialization, so only a holder of the peer key
+ * can build or read them.
+ *
+ * The sender computes the MAC over the public key and then encrypts the
+ * public key with ChaCha20 using that MAC in the 96-bit nonce area of the
+ * 128-bit IV, after a zero 32-bit block counter. The receiver decrypts with
+ * the received MAC and verifies the MAC over the recovered public key. The
+ * response MAC also covers the request public key, binding it to the request.
  *
  * The session key is HKDF over the X448 shared secret, salted with both
- * xnonces and public keys.
+ * public keys.
  */
 
-#define KEX_ENC_LEN (ASFT_X448_KEY_LEN + ASFT_KEY_PKT_PAD)
-
-static int kex_packet_keys(
-    uint8_t nonce[CHACHA_NONCE_SIZE],
-    uint8_t subkey[CHACHA_KEY_SIZE],
-    uint8_t mac_key[CHACHA_KEY_SIZE],
-    struct asft_crypto_ctx *ctx,
-    enum asft_msg_dir dir,
-    const uint8_t xnonce[ASFT_KEY_XNONCE_LEN]
-) {
-    uint8_t keys[CHACHA_NONCE_SIZE + 2 * CHACHA_KEY_SIZE] = {0};
-    int rv = 1;
-
-    if (HKDF(keys, sizeof(keys), ctx->kex_key[dir], CHACHA_KEY_SIZE,
-             (void *) xnonce, ASFT_KEY_XNONCE_LEN, "asft-key-exchange-packet"))
-        goto error;
-
-    memcpy(nonce, keys, CHACHA_NONCE_SIZE);
-    memcpy(subkey, keys + CHACHA_NONCE_SIZE, CHACHA_KEY_SIZE);
-    memcpy(mac_key, keys + CHACHA_NONCE_SIZE + CHACHA_KEY_SIZE, CHACHA_KEY_SIZE);
-
-    rv = 0;
-
-error:
-
-    OPENSSL_cleanse(keys, sizeof(keys));
-
-    return rv;
-}
+_Static_assert(CHACHA_COUNTER_SIZE + ASFT_KEY_MAC_LEN == CHACHA_IV_SIZE,
+               "key exchange MAC must fill the ChaCha20 nonce");
 
 static int kex_seal(
     struct asft_crypto_ctx *ctx,
@@ -886,32 +873,25 @@ static int kex_seal(
     size_t ad_len
 ) {
     int rv = 1;
-    uint8_t nonce[CHACHA_NONCE_SIZE] = {0}, subkey[CHACHA_KEY_SIZE] = {0};
-    uint8_t mac_key[CHACHA_KEY_SIZE] = {0};
     uint8_t iv[CHACHA_IV_SIZE] = {0};
-    uint8_t plain[KEX_ENC_LEN] = {0};
+    uint8_t plain[ASFT_X448_KEY_LEN] = {0};
 
-    memcpy(plain, pub, ASFT_X448_KEY_LEN);
+    memcpy(plain, pub, sizeof(plain));
 
-    if (RAND_bytes(pkt->xnonce, sizeof(pkt->xnonce)) != 1)
-        goto error;
-    if (kex_packet_keys(nonce, subkey, mac_key, ctx, dir, pkt->xnonce))
-        goto error;
-    chacha20_iv_nonce(iv, nonce);
-    if (chacha20(pkt->X448_pubkey, plain, sizeof(plain), subkey, iv))
-        goto error;
-    if (blake2s_mac(pkt->tag, sizeof(pkt->tag), mac_key,
-                    pkt->xnonce, sizeof(pkt->xnonce) + KEX_ENC_LEN,
+    if (blake2s_mac(pkt->mac, sizeof(pkt->mac), ctx->kex_mac_key[dir],
+                    plain, sizeof(plain),
                     ad, ad_len))
+        goto error;
+
+    /* The MAC authenticates the key and doubles as the ChaCha20 IV. */
+    memcpy(iv + CHACHA_COUNTER_SIZE, pkt->mac, sizeof(pkt->mac));
+    if (chacha20(pkt->X448_pubkey, plain, sizeof(plain), ctx->kex_enc_key[dir], iv))
         goto error;
 
     rv = 0;
 
 error:
 
-    OPENSSL_cleanse(nonce, sizeof(nonce));
-    OPENSSL_cleanse(subkey, sizeof(subkey));
-    OPENSSL_cleanse(mac_key, sizeof(mac_key));
     OPENSSL_cleanse(plain, sizeof(plain));
 
     return rv;
@@ -927,35 +907,30 @@ static int kex_open(
     size_t ad_len
 ) {
     int rv = -1;
-    uint8_t nonce[CHACHA_NONCE_SIZE] = {0}, subkey[CHACHA_KEY_SIZE] = {0};
-    uint8_t mac_key[CHACHA_KEY_SIZE] = {0};
     uint8_t iv[CHACHA_IV_SIZE] = {0};
-    uint8_t tag[ASFT_KEY_TAG_LEN] = {0};
+    uint8_t mac[ASFT_KEY_MAC_LEN] = {0};
 
-    if (kex_packet_keys(nonce, subkey, mac_key, ctx, dir, pkt->xnonce))
+    memcpy(iv + CHACHA_COUNTER_SIZE, pkt->mac, sizeof(pkt->mac));
+    if (chacha20(pub, (uint8_t *) pkt->X448_pubkey, ASFT_X448_KEY_LEN, ctx->kex_enc_key[dir], iv))
         goto error;
-    if (blake2s_mac(tag, sizeof(tag), mac_key,
-                    (uint8_t *) pkt->xnonce, sizeof(pkt->xnonce) + KEX_ENC_LEN,
+
+    if (blake2s_mac(mac, sizeof(mac), ctx->kex_mac_key[dir],
+                    pub, ASFT_X448_KEY_LEN,
                     ad, ad_len))
         goto error;
 
-    if (CRYPTO_memcmp(tag, pkt->tag, sizeof(tag))) {
+    if (CRYPTO_memcmp(mac, pkt->mac, sizeof(mac))) {
         rv = 1;
         goto error;
     }
-
-    chacha20_iv_nonce(iv, nonce);
-    if (chacha20(pub, (uint8_t *) pkt->X448_pubkey, ASFT_X448_KEY_LEN, subkey, iv))
-        goto error;
 
     rv = 0;
 
 error:
 
-    OPENSSL_cleanse(nonce, sizeof(nonce));
-    OPENSSL_cleanse(subkey, sizeof(subkey));
-    OPENSSL_cleanse(mac_key, sizeof(mac_key));
-    OPENSSL_cleanse(tag, sizeof(tag));
+    if (rv)
+        OPENSSL_cleanse(pub, ASFT_X448_KEY_LEN);
+    OPENSSL_cleanse(mac, sizeof(mac));
 
     return rv;
 }
@@ -982,9 +957,7 @@ static int kex_derive_session_key(
     uint8_t session_id[SESSION_ID_LEN],
     EVP_PKEY *pkey,
     const uint8_t peer_pub[ASFT_X448_KEY_LEN],
-    const uint8_t *req_xnonce,
     const uint8_t *req_pub,
-    const uint8_t *resp_xnonce,
     const uint8_t *resp_pub
 ) {
     int rv = 1;
@@ -992,7 +965,7 @@ static int kex_derive_session_key(
     EVP_PKEY_CTX *pctx = NULL;
     uint8_t shared[ASFT_X448_KEY_LEN] = {0};
     size_t shared_len = sizeof(shared);
-    uint8_t transcript[2 * (ASFT_KEY_XNONCE_LEN + ASFT_X448_KEY_LEN)];
+    uint8_t transcript[2 * ASFT_X448_KEY_LEN];
     uint8_t hash[CHACHA_KEY_SIZE] = {0};
     uint8_t *t = transcript;
 
@@ -1011,9 +984,7 @@ static int kex_derive_session_key(
         shared_len != sizeof(shared))
         goto error;
 
-    memcpy(t, req_xnonce, ASFT_KEY_XNONCE_LEN);   t += ASFT_KEY_XNONCE_LEN;
-    memcpy(t, req_pub, ASFT_X448_KEY_LEN);        t += ASFT_X448_KEY_LEN;
-    memcpy(t, resp_xnonce, ASFT_KEY_XNONCE_LEN);  t += ASFT_KEY_XNONCE_LEN;
+    memcpy(t, req_pub, ASFT_X448_KEY_LEN);   t += ASFT_X448_KEY_LEN;
     memcpy(t, resp_pub, ASFT_X448_KEY_LEN);
 
     if (HKDF(out, SESSION_KEY_SIZE, shared, sizeof(shared),
@@ -1083,7 +1054,6 @@ int asft_crypto_kex_request(struct asft_crypto_ctx *ctx, asft_key_pkt *req)
 
     ctx->kex_pkey = pkey;
     memcpy(ctx->kex_pub, pub, sizeof(pub));
-    memcpy(ctx->kex_xnonce, req->xnonce, sizeof(ctx->kex_xnonce));
 
     return 0;
 }
@@ -1093,21 +1063,18 @@ int asft_crypto_kex_accept(struct asft_crypto_ctx *ctx, const asft_key_pkt *resp
     uint8_t resp_pub[ASFT_X448_KEY_LEN] = {0};
     uint8_t key[SESSION_KEY_SIZE] = {0};
     uint8_t session_id[SESSION_ID_LEN] = {0};
-    uint8_t ad[ASFT_KEY_XNONCE_LEN + ASFT_X448_KEY_LEN] = {0};
     int rv = 1;
 
     if (!ctx->kex_pkey)
         goto error;
 
-    /* The response is bound to the whole request: xnonce and public key */
-    memcpy(ad, ctx->kex_xnonce, sizeof(ctx->kex_xnonce));
-    memcpy(ad + ASFT_KEY_XNONCE_LEN, ctx->kex_pub, sizeof(ctx->kex_pub));
-    if (kex_open(ctx, ASFT_MSG_DIR_RESPONSE, resp_pub, resp, ad, sizeof(ad)))
+    /* The response is bound to the request public key */
+    if (kex_open(ctx, ASFT_MSG_DIR_RESPONSE, resp_pub, resp,
+                 ctx->kex_pub, sizeof(ctx->kex_pub)))
         goto error;
 
     if (kex_derive_session_key(key, session_id, ctx->kex_pkey, resp_pub,
-                               ctx->kex_xnonce, ctx->kex_pub,
-                               resp->xnonce, resp_pub)) {
+                               ctx->kex_pub, resp_pub)) {
         asft_error("Cannot derive session key\n");
         goto error;
     }
@@ -1123,7 +1090,6 @@ int asft_crypto_kex_accept(struct asft_crypto_ctx *ctx, const asft_key_pkt *resp
 
 error:
 
-    OPENSSL_cleanse(ad, sizeof(ad));
     OPENSSL_cleanse(session_id, sizeof(session_id));
     OPENSSL_cleanse(key, sizeof(key));
 
@@ -1136,7 +1102,6 @@ int asft_crypto_kex_respond(struct asft_crypto_ctx *ctx, asft_key_pkt *resp, con
     uint8_t pub[ASFT_X448_KEY_LEN] = {0};
     uint8_t key[SESSION_KEY_SIZE] = {0};
     uint8_t session_id[SESSION_ID_LEN] = {0};
-    uint8_t ad[ASFT_KEY_XNONCE_LEN + ASFT_X448_KEY_LEN] = {0};
     EVP_PKEY *pkey = NULL;
     int rv;
 
@@ -1152,17 +1117,14 @@ int asft_crypto_kex_respond(struct asft_crypto_ctx *ctx, asft_key_pkt *resp, con
         goto error;
     }
 
-    /* The response is bound to the whole request: xnonce and public key */
-    memcpy(ad, req->xnonce, sizeof(req->xnonce));
-    memcpy(ad + ASFT_KEY_XNONCE_LEN, req_pub, sizeof(req_pub));
-    if (kex_seal(ctx, ASFT_MSG_DIR_RESPONSE, resp, pub, ad, sizeof(ad))) {
+    /* The response is bound to the request public key */
+    if (kex_seal(ctx, ASFT_MSG_DIR_RESPONSE, resp, pub, req_pub, sizeof(req_pub))) {
         asft_error("Cannot build key exchange response\n");
         goto error;
     }
 
     if (kex_derive_session_key(key, session_id, pkey, req_pub,
-                               req->xnonce, req_pub,
-                               resp->xnonce, pub)) {
+                               req_pub, pub)) {
         asft_error("Cannot derive session key\n");
         goto error;
     }
@@ -1179,7 +1141,6 @@ int asft_crypto_kex_respond(struct asft_crypto_ctx *ctx, asft_key_pkt *resp, con
 
 error:
 
-    OPENSSL_cleanse(ad, sizeof(ad));
     OPENSSL_cleanse(session_id, sizeof(session_id));
     OPENSSL_cleanse(key, sizeof(key));
     if (pkey)

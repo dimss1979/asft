@@ -38,27 +38,24 @@ typedef struct _asft_pkt {
 } __attribute__((packed)) asft_pkt;
 
 /*
- * Key exchange packet, the same length as a full data packet so that it
- * cannot be told apart by size. Everything after xnonce is encrypted.
- * tag is a MAC over xnonce and the ciphertext (plus the request xnonce and
- * public key for the response). The 128-bit xnonce and the per-direction key
- * exchange key are expanded with HKDF into the ChaCha20 nonce, ChaCha20
- * subkey, and MAC key.
+ * Key exchange packet, identified by its length (68 bytes), which differs
+ * from both data packet lengths. It carries only an ephemeral X448 public key
+ * and a 96-bit MAC. The public key is encrypted with ChaCha20 using that MAC
+ * as the nonce in the IV; the MAC authenticates the public key (and, for a
+ * response, the request public key too). The per-direction key exchange
+ * encryption and MAC keys are derived from the link key with HKDF when the
+ * context is created.
  */
-#define ASFT_KEY_TAG_LEN    16
-#define ASFT_KEY_XNONCE_LEN 16
-#define ASFT_X448_KEY_LEN   56
-#define ASFT_KEY_PKT_PAD \
-    (sizeof(asft_pkt) - ASFT_KEY_TAG_LEN - ASFT_KEY_XNONCE_LEN - ASFT_X448_KEY_LEN)
+#define ASFT_X448_KEY_LEN 56
+#define ASFT_KEY_MAC_LEN  12
 
 typedef struct _asft_key_pkt {
-    uint8_t tag[ASFT_KEY_TAG_LEN];
-    uint8_t xnonce[ASFT_KEY_XNONCE_LEN];
-    uint8_t X448_pubkey[ASFT_X448_KEY_LEN];
-    uint8_t pad[ASFT_KEY_PKT_PAD];
+    uint8_t X448_pubkey[ASFT_X448_KEY_LEN]; /* encrypted */
+    uint8_t mac[ASFT_KEY_MAC_LEN];
 } __attribute__((packed)) asft_key_pkt;
 
-_Static_assert(sizeof(asft_key_pkt) == sizeof(asft_pkt), "key packet must match data packet length");
+_Static_assert(sizeof(asft_key_pkt) == ASFT_X448_KEY_LEN + ASFT_KEY_MAC_LEN,
+               "key exchange packet must be 56-byte key plus 12-byte MAC");
 
 struct asft_pkt_flags {
     uint8_t rst;

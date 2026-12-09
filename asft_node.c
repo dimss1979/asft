@@ -125,7 +125,10 @@ int asft_node_loop(void)
             asft_error("Cannot receive packet\n");
             return 1;
         }
-        if (!rv || !cpkt || pkt_len < (sizeof(asft_pkt) - ASFT_BLOCK_LEN) || pkt_len > sizeof(asft_pkt)) {
+        if (!rv || !cpkt ||
+            (pkt_len != sizeof(asft_key_pkt) &&
+             pkt_len != sizeof(asft_pkt) - ASFT_BLOCK_LEN &&
+             pkt_len != sizeof(asft_pkt))) {
             continue;
         }
 
@@ -135,12 +138,14 @@ int asft_node_loop(void)
 
         if (pkt_len == sizeof(asft_key_pkt)) {
             rv = asft_crypto_kex_respond(gw.crypto_ctx, (asft_key_pkt *) &cresp, (asft_key_pkt *) cpkt);
-            if (rv < 0) {
-                asft_error("Key exchange failed\n");
+            if (rv) {
+                if (rv < 0)
+                    asft_error("Key exchange failed\n");
+                else
+                    asft_debug("Key exchange request rejected\n");
                 continue;
             }
-            if (!rv)
-                is_key_exchange = true;
+            is_key_exchange = true;
         }
 
         if (!is_key_exchange) {

@@ -210,7 +210,7 @@ no compatible way to evolve the wire format.
 ### 4.5 Key exchange replay cache
 
 The node answers replayed key exchange requests, which lets an attacker churn
-the candidate ring (bounded, but noisy). A small nonce cache would drop
+the candidate ring (bounded, but noisy). A small request cache would drop
 replays cheaply.
 
 ### 4.6 Retention and delivery policy

@@ -287,8 +287,9 @@ int asft_gateway_loop(void)
 
             if (
                 !cresp ||
-                rx_packet_len < (sizeof(asft_pkt) - ASFT_BLOCK_LEN) ||
-                rx_packet_len > sizeof(asft_pkt)
+                (rx_packet_len != sizeof(asft_key_pkt) &&
+                 rx_packet_len != (sizeof(asft_pkt) - ASFT_BLOCK_LEN) &&
+                 rx_packet_len != sizeof(asft_pkt))
             )
                 continue;
 
@@ -307,6 +308,9 @@ int asft_gateway_loop(void)
                 got_response = true;
                 keep_talking = true;
             } else {
+                if (rx_packet_len == sizeof(asft_key_pkt))
+                    continue;
+
                 if (asft_decrypt_resp(n->crypto_ctx, &resp, cresp, rx_packet_len)) {
                     asft_debug("Decryption failed\n");
                     continue;
