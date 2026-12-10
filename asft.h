@@ -38,13 +38,32 @@ typedef struct _asft_pkt {
 } __attribute__((packed)) asft_pkt;
 
 /*
+ * Freshness ping/pong packet, identified by its length (10 bytes), which
+ * differs from every other packet length. Ping carries a 32-bit random nonce
+ * (xnonce1); pong carries a 32-bit random nonce (xnonce2). The 48-bit MAC
+ * covers xnonce1 for a ping and both nonces for a pong. After the pong both
+ * sides know xnonce = xnonce1 || xnonce2, which is mixed into the X448 MAC to
+ * bind the key exchange to this fresh exchange.
+ */
+#define ASFT_PING_NONCE_LEN 4
+#define ASFT_XNONCE_LEN     (2 * ASFT_PING_NONCE_LEN)
+
+typedef struct _asft_ping_pkt {
+    uint8_t nonce[ASFT_PING_NONCE_LEN];
+    uint8_t mac[ASFT_TAG_LEN];
+} __attribute__((packed)) asft_ping_pkt;
+
+_Static_assert(sizeof(asft_ping_pkt) == ASFT_PING_NONCE_LEN + ASFT_TAG_LEN,
+               "ping/pong packet must be a 4-byte nonce plus a 6-byte MAC");
+
+/*
  * Key exchange packet, identified by its length (68 bytes), which differs
  * from both data packet lengths. It carries only an ephemeral X448 public key
  * and a 96-bit MAC. The public key is encrypted with ChaCha20 using that MAC
- * as the nonce in the IV; the MAC authenticates the public key (and, for a
- * response, the request public key too). The per-direction key exchange
- * encryption and MAC keys are derived from the link key with HKDF when the
- * context is created.
+ * as the nonce in the IV; the MAC authenticates the public key and the
+ * ping/pong nonce (and, for a response, the request public key too). The
+ * per-direction key exchange encryption and MAC keys are derived from the link
+ * key with HKDF when the context is created.
  */
 #define ASFT_X448_KEY_LEN 56
 #define ASFT_KEY_MAC_LEN  12
@@ -133,9 +152,25 @@ int asft_crypto_fingerprint(struct asft_crypto_ctx *ctx, char *out, size_t out_l
 bool asft_crypto_session_exhausted(struct asft_crypto_ctx *ctx);
 
 /*
- * Session key exchange (X448). Gateway builds a request, node answers it and
- * the gateway then accepts the response. Return 0 on success, 1 when the
- * packet does not authenticate, -1 on internal error (node respond only).
+ * Freshness ping/pong. The gateway builds a ping, the node answers it. Both
+ * sides then know the xnonce used to bind the following X448 exchange.
+ * Return 0 on success, 1 when the packet does not authenticate, -1 on
+ * internal error.
+ */
+
+/* Gateway: generate a fresh ping and remember xnonce1. */
+int asft_crypto_ping_build(struct asft_crypto_ctx *ctx, asft_ping_pkt *ping);
+/* Gateway: verify a pong and remember the resulting xnonce. */
+int asft_crypto_pong_verify(struct asft_crypto_ctx *ctx, const asft_ping_pkt *pong);
+/* Node: verify a ping, build a pong and remember the resulting xnonce. */
+int asft_crypto_ping_respond(struct asft_crypto_ctx *ctx, asft_ping_pkt *pong,
+                             const asft_ping_pkt *ping);
+
+/*
+ * Session key exchange (X448), bound to the xnonce from the ping/pong.
+ * Gateway builds a request, node answers it and the gateway then accepts the
+ * response. Return 0 on success, 1 when the packet does not authenticate,
+ * -1 on internal error (node respond only).
  */
 
 /* Gateway: start a new exchange, replacing any pending one. */
@@ -143,10 +178,12 @@ int asft_crypto_kex_request(struct asft_crypto_ctx *ctx, asft_key_pkt *req);
 /* Gateway: verify the response to the pending request and set the session key. */
 int asft_crypto_kex_accept(struct asft_crypto_ctx *ctx, const asft_key_pkt *resp);
 /*
- * Node: verify a request and build the response. The derived session key is
- * only stored as a candidate; nothing else changes.
+ * Node: verify a request against the recent ping/pong nonces and build the
+ * response. The session key is installed immediately on success.
  */
 int asft_crypto_kex_respond(struct asft_crypto_ctx *ctx, asft_key_pkt *resp, const asft_key_pkt *req);
+/* Abandon a pending exchange (e.g. its response timed out). */
+void asft_crypto_kex_abort(struct asft_crypto_ctx *ctx);
 
 int asft_encrypt_req(
     struct asft_crypto_ctx *ctx,
@@ -258,6 +295,7 @@ struct asft_peer {
     uint64_t pause_until;               /* gateway */
     uint32_t backoff_time;              /* gateway */
     uint64_t no_response_count;         /* gateway */
+    bool kex_ping_done;                 /* gateway: pong received, xnonce ready */
 
     // Note that these two flags are generally independent of each other
     // Because file transfer can outlive session key

@@ -41,6 +41,14 @@ static void reset_backoff(struct asft_peer *n)
     n->pause_until = 0;
 }
 
+/* Drop any session and pending exchange; the next attempt starts with a ping. */
+static void start_handshake(struct asft_peer *n)
+{
+    n->session_key_established = false;
+    n->kex_ping_done = false;
+    asft_crypto_kex_abort(n->crypto_ctx);
+}
+
 static void unpause_for_download()
 {
     uint64_t now = asft_now();
@@ -223,6 +231,7 @@ int asft_gateway_loop(void)
 
         asft_pkt pkt = {0}, cpkt = {0}, resp = {0};
         asft_key_pkt kpkt = {0};
+        asft_ping_pkt ppkt = {0};
         asft_pkt *cresp = NULL;
         size_t pkt_len = 0, rx_packet_len = 0;
         bool keep_talking = false;
@@ -230,13 +239,24 @@ int asft_gateway_loop(void)
         void *tx_buf = &cpkt;
 
         if (!n->session_key_established) {
-            asft_debug("Session key not established for node '%s'\n", n->label);
-            pkt_len = sizeof(asft_key_pkt);
-            tx_buf = &kpkt;
+            if (!n->kex_ping_done) {
+                asft_debug("Sending ping to node '%s'\n", n->label);
+                pkt_len = sizeof(asft_ping_pkt);
+                tx_buf = &ppkt;
 
-            if (asft_crypto_kex_request(n->crypto_ctx, &kpkt)) {
-                asft_error("Node '%s' cannot build key exchange request\n", n->label);
-                return 1;
+                if (asft_crypto_ping_build(n->crypto_ctx, &ppkt)) {
+                    asft_error("Node '%s' cannot build ping\n", n->label);
+                    return 1;
+                }
+            } else {
+                asft_debug("Sending key exchange request to node '%s'\n", n->label);
+                pkt_len = sizeof(asft_key_pkt);
+                tx_buf = &kpkt;
+
+                if (asft_crypto_kex_request(n->crypto_ctx, &kpkt)) {
+                    asft_error("Node '%s' cannot build key exchange request\n", n->label);
+                    return 1;
+                }
             }
         } else {
             if (n->ready) {
@@ -287,7 +307,8 @@ int asft_gateway_loop(void)
 
             if (
                 !cresp ||
-                (rx_packet_len != sizeof(asft_key_pkt) &&
+                (rx_packet_len != sizeof(asft_ping_pkt) &&
+                 rx_packet_len != sizeof(asft_key_pkt) &&
                  rx_packet_len != (sizeof(asft_pkt) - ASFT_BLOCK_LEN) &&
                  rx_packet_len != sizeof(asft_pkt))
             )
@@ -296,19 +317,34 @@ int asft_gateway_loop(void)
             asft_debug("Received %u bytes\n", rx_packet_len);
 
             if (!n->session_key_established) {
-                asft_debug("Expecting key response for node '%s'\n", n->label);
-                if (rx_packet_len != sizeof(asft_key_pkt) ||
-                    asft_crypto_kex_accept(n->crypto_ctx, (asft_key_pkt *) cresp)) {
-                    asft_debug("Key exchange response rejected\n");
-                    continue;
+                if (!n->kex_ping_done) {
+                    asft_debug("Expecting pong from node '%s'\n", n->label);
+                    if (rx_packet_len != sizeof(asft_ping_pkt) ||
+                        asft_crypto_pong_verify(n->crypto_ctx, (asft_ping_pkt *) cresp)) {
+                        asft_debug("Pong rejected\n");
+                        continue;
+                    }
+                    asft_debug("Pong received from node '%s'\n", n->label);
+                    n->kex_ping_done = true;
+                    talk_same_node = true;
+                    got_response = true;
+                    keep_talking = true;
+                } else {
+                    asft_debug("Expecting key response for node '%s'\n", n->label);
+                    if (rx_packet_len != sizeof(asft_key_pkt) ||
+                        asft_crypto_kex_accept(n->crypto_ctx, (asft_key_pkt *) cresp)) {
+                        asft_debug("Key exchange response rejected\n");
+                        continue;
+                    }
+                    asft_debug("Session key established with node '%s'\n", n->label);
+                    n->session_key_established = true;
+                    n->kex_ping_done = false;
+                    got_response = true;
+                    keep_talking = true;
                 }
-                asft_debug("Session key established with node '%s'\n", n->label);
-                n->session_key_established = true;
-                talk_same_node = true;
-                got_response = true;
-                keep_talking = true;
             } else {
-                if (rx_packet_len == sizeof(asft_key_pkt))
+                if (rx_packet_len == sizeof(asft_key_pkt) ||
+                    rx_packet_len == sizeof(asft_ping_pkt))
                     continue;
 
                 if (asft_decrypt_resp(n->crypto_ctx, &resp, cresp, rx_packet_len)) {
@@ -353,7 +389,13 @@ int asft_gateway_loop(void)
             if (n->no_response_count > ASFT_MAX_NO_RESPONSE) {
                 asft_debug("Node '%s' has not responded for %u consecutive times, clearing session key\n",
                            n->label, ASFT_MAX_NO_RESPONSE + 1);
-                n->session_key_established = false;
+                start_handshake(n);
+            }
+
+            /* A lost pong or key exchange response restarts from ping. */
+            if (!n->session_key_established) {
+                n->kex_ping_done = false;
+                asft_crypto_kex_abort(n->crypto_ctx);
             }
         } else {
             n->no_response_count = 0;
@@ -361,7 +403,7 @@ int asft_gateway_loop(void)
 
         if (n->session_key_established && asft_crypto_session_exhausted(n->crypto_ctx)) {
             asft_debug("Packet counter exhausted for node '%s', clearing session key\n", n->label);
-            n->session_key_established = false;
+            start_handshake(n);
             keep_talking = true;
         }
 

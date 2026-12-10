@@ -33,28 +33,21 @@
  * retries bound how far a node's accepted packet counter can advance. */
 
 /*
- * Number of session keys the node keeps as candidates until an authenticated
- * data packet proves which one the gateway is using (see candidate_key and
- * asft_decrypt_req()). A replayed key exchange request makes the node answer
- * with a fresh key pair and push another candidate into this ring, so enough
- * replays could evict the real key before the gateway's first data packet.
+ * Number of ping/pong nonces the node remembers after answering pings. The
+ * gateway normally sends the X448 request immediately after the pong, but a
+ * pong can be delayed or lost, so several recent nonces may be outstanding.
+ * A matching X448 request clears the whole ring, so every nonce is good for
+ * exactly one key exchange.
  *
- * Ten is sufficient for the intended channel: the candidate only has to
- * survive from the node's response to that first data packet, i.e. one
- * turnaround plus one frame. On a half-duplex serial link an attacker sharing
- * the medium cannot inject while either endpoint is transmitting without
- * corrupting the frame, so only one or two packets fit in that window, far
- * fewer than needed to overwrite ten candidates. At 1200 baud a full frame
- * already takes about 720 ms.
- *
- * Revisit this bound if the deployment uses a buffered/high-latency modem,
- * gives an attacker a high-speed local path to the node, or allows an active
- * jammer to stretch the window across the gateway's retries. The fix in those
- * cases is a small replay cache of request public keys (or a rate limit), not
- * a larger ring. Even if candidates are churned, no session key is disclosed:
- * each response uses a fresh X448 key pair.
+ * Ten is sufficient for the intended channel: on a half-duplex serial link an
+ * attacker sharing the medium cannot inject while either endpoint is
+ * transmitting without corrupting the frame, and only one or two frames fit
+ * between the pong and the X448 request. At 1200 baud a full frame already
+ * takes about 720 ms. Revisit this bound if the deployment uses a
+ * buffered/high-latency modem or gives an attacker a high-speed local path to
+ * the node.
  */
-#define KEX_CANDIDATES   10
+#define XNONCE_RING_SIZE 10
 
 struct asft_crypto_ctx {
     /*
@@ -67,21 +60,26 @@ struct asft_crypto_ctx {
     uint8_t msg_hdr_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
     uint8_t kex_enc_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
     uint8_t kex_mac_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
+    uint8_t ping_mac_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
 
-    /*
-     * Session key (gateway: established). On the node, new keys are written
-     * to candidate_key as key exchange requests arrive, a ring buffer that
-     * overwrites the oldest entry, until a packet confirms one of them.
-     */
+    /* Session key, installed by the gateway on accept and by the node on respond. */
     bool session_valid;
     uint8_t pkt_enc_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
     uint8_t pkt_mac_key[ASFT_MSG_DIR_COUNT][CHACHA_KEY_SIZE];
     /* Wire representation of the counter: keyed permutation of byte values and its inverse */
     uint8_t ctr_fwd[ASFT_MSG_DIR_COUNT][256];
     uint8_t ctr_inv[ASFT_MSG_DIR_COUNT][256];
-    uint8_t candidate_key[KEX_CANDIDATES][SESSION_KEY_SIZE];
-    size_t candidate_idx;
-    size_t candidate_cnt;
+
+    /* Gateway: current ping nonce, then the pong-confirmed xnonce */
+    uint8_t ping_nonce1[ASFT_PING_NONCE_LEN];
+    bool ping_nonce1_valid;
+    uint8_t pending_xnonce[ASFT_XNONCE_LEN];
+    bool pending_xnonce_valid;
+
+    /* Node: recent ping/pong nonces, oldest overwritten */
+    uint8_t xnonce_ring[XNONCE_RING_SIZE][ASFT_XNONCE_LEN];
+    size_t xnonce_ring_idx;
+    size_t xnonce_ring_cnt;
 
     /* Gateway: key exchange request waiting for its response */
     EVP_PKEY *kex_pkey;
@@ -106,6 +104,11 @@ static const char *const kex_enc_key_info[ASFT_MSG_DIR_COUNT] = {
 static const char *const kex_mac_key_info[ASFT_MSG_DIR_COUNT] = {
     "asft-key-exchange-mac-key-request",
     "asft-key-exchange-mac-key-response",
+};
+
+static const char *const ping_mac_key_info[ASFT_MSG_DIR_COUNT] = {
+    "asft-ping-mac-key-request",
+    "asft-ping-mac-key-response",
 };
 
 static const char *const pkt_enc_info[ASFT_MSG_DIR_COUNT] = {
@@ -412,6 +415,15 @@ struct asft_crypto_ctx *asft_crypto_ctx_init(const char *key_b64, const char *ne
         );
         if (rv)
             goto error;
+
+        rv = HKDF(
+            ctx->ping_mac_key[dir], sizeof(ctx->ping_mac_key[dir]),
+            key, sizeof(key),
+            salt, sizeof(salt),
+            ping_mac_key_info[dir]
+        );
+        if (rv)
+            goto error;
     }
 
     rv = 0;
@@ -670,61 +682,13 @@ int asft_decrypt_req(
     asft_pkt *cpkt,
     size_t cpkt_len
 ) {
-    bool verified = ctx->session_valid &&
-        !pkt_verify(ctx->pkt_mac_key[ASFT_MSG_DIR_REQUEST], cpkt, cpkt_len);
-    bool adopted = false;
-    uint8_t adopted_counter = 0;
-
-    /* Otherwise the packet may be the first one under a candidate key, newest first */
-    for (size_t k = 0; !verified && k < ctx->candidate_cnt; k++) {
-        size_t i = (ctx->candidate_idx + KEX_CANDIDATES - 1 - k) % KEX_CANDIDATES;
-        uint8_t mac_key[CHACHA_KEY_SIZE] = {0};
-        uint8_t fwd[256] = {0};
-        uint8_t inv[256] = {0};
-        int rv = derive_pkt_key(mac_key, ctx->candidate_key[i], pkt_mac_info[ASFT_MSG_DIR_REQUEST]);
-        uint8_t counter;
-
-        if (!rv)
-            rv = pkt_verify(mac_key, cpkt, cpkt_len);
-        OPENSSL_cleanse(mac_key, sizeof(mac_key));
-        if (rv)
-            continue;
-
-        /* Decode the counter under the candidate before committing to the key. */
-        if (derive_ctr_perm(fwd, inv, ctx->candidate_key[i], ctr_perm_info[ASFT_MSG_DIR_REQUEST])) {
-            OPENSSL_cleanse(fwd, sizeof(fwd));
-            OPENSSL_cleanse(inv, sizeof(inv));
-            continue;
-        }
-        counter = inv[cpkt->counter];
-        OPENSSL_cleanse(fwd, sizeof(fwd));
-        OPENSSL_cleanse(inv, sizeof(inv));
-
-        /*
-         * A replacement session legitimately starts at a small counter. A
-         * higher counter must not replace a live session, otherwise a captured
-         * packet under a resident candidate could reset the replay floor.
-         */
-        if (ctx->session_valid && ctx->counter > 0 &&
-            counter > ASFT_COUNTER_RETRY_MAX && counter <= ctx->counter)
-            continue;
-
-        if (session_set(ctx, ctx->candidate_key[i]))
-            return 1;
-        adopted = true;
-        adopted_counter = counter;
-        asft_debug("Session key established\n");
-        OPENSSL_cleanse(ctx->candidate_key, sizeof(ctx->candidate_key));
-        ctx->candidate_idx = 0;
-        ctx->candidate_cnt = 0;
-        verified = true;
-    }
-
-    if (!verified)
+    if (!ctx->session_valid || cpkt_len <= PKT_BODY_OFFSET)
         return 1;
 
-    uint8_t counter = adopted ? adopted_counter :
-        ctx->ctr_inv[ASFT_MSG_DIR_REQUEST][cpkt->counter];
+    if (pkt_verify(ctx->pkt_mac_key[ASFT_MSG_DIR_REQUEST], cpkt, cpkt_len))
+        return 1;
+
+    uint8_t counter = ctx->ctr_inv[ASFT_MSG_DIR_REQUEST][cpkt->counter];
 
     if (counter <= ctx->counter ||
         (unsigned int) counter > (unsigned int) ctx->counter + ASFT_COUNTER_RETRY_MAX) {
@@ -843,22 +807,29 @@ int asft_verify_msg_hdr(
 }
 
 /*
- * Session key exchange.
+ * Freshness ping/pong and session key exchange.
  *
- * Both packets carry only an ephemeral X448 public key (56 bytes) and a
+ * A ping carries a 32-bit random nonce and a 48-bit MAC; a pong carries its
+ * own nonce and a MAC over both. The resulting xnonce (xnonce1 || xnonce2) is
+ * included in the X448 MAC, so a key exchange request only verifies against a
+ * pong the node has recently sent. The node keeps the recent xnonces in a
+ * small ring and clears the whole ring when one of them matches.
+ *
+ * Both X448 packets carry only an ephemeral public key (56 bytes) and a
  * 96-bit MAC (12 bytes), so the packet is identified by its length. The
  * per-direction key exchange encryption and MAC keys are derived from the
  * link key during context initialization, so only a holder of the peer key
  * can build or read them.
  *
- * The sender computes the MAC over the public key and then encrypts the
- * public key with ChaCha20 using that MAC in the 96-bit nonce area of the
- * 128-bit IV, after a zero 32-bit block counter. The receiver decrypts with
- * the received MAC and verifies the MAC over the recovered public key. The
- * response MAC also covers the request public key, binding it to the request.
+ * The sender computes the MAC over the public key and the xnonce, then
+ * encrypts the public key with ChaCha20 using that MAC in the 96-bit nonce
+ * area of the 128-bit IV, after a zero 32-bit block counter. The receiver
+ * decrypts with the received MAC and verifies the MAC over the recovered
+ * public key. The response MAC also covers the request public key, binding it
+ * to the request.
  *
  * The session key is HKDF over the X448 shared secret, salted with both
- * public keys.
+ * public keys. Both ends install it as soon as the X448 packet is processed.
  */
 
 _Static_assert(CHACHA_COUNTER_SIZE + ASFT_KEY_MAC_LEN == CHACHA_IV_SIZE,
@@ -897,6 +868,49 @@ error:
     return rv;
 }
 
+/* Decrypt the peer public key using the received MAC as the ChaCha20 nonce. */
+static int kex_decrypt(
+    struct asft_crypto_ctx *ctx,
+    enum asft_msg_dir dir,
+    uint8_t pub[ASFT_X448_KEY_LEN],
+    const asft_key_pkt *pkt
+) {
+    uint8_t iv[CHACHA_IV_SIZE] = {0};
+
+    memcpy(iv + CHACHA_COUNTER_SIZE, pkt->mac, sizeof(pkt->mac));
+
+    return chacha20(pub, (uint8_t *) pkt->X448_pubkey, ASFT_X448_KEY_LEN,
+                    ctx->kex_enc_key[dir], iv);
+}
+
+/* Returns 0 if the MAC matches, 1 otherwise, -1 on internal error. */
+static int kex_verify(
+    struct asft_crypto_ctx *ctx,
+    enum asft_msg_dir dir,
+    const uint8_t pub[ASFT_X448_KEY_LEN],
+    const uint8_t mac[ASFT_KEY_MAC_LEN],
+    const uint8_t *ad,
+    size_t ad_len
+) {
+    uint8_t actual[ASFT_KEY_MAC_LEN] = {0};
+    int rv;
+
+    if (blake2s_mac(actual, sizeof(actual), ctx->kex_mac_key[dir],
+                    (uint8_t *) pub, ASFT_X448_KEY_LEN,
+                    (uint8_t *) ad, ad_len)) {
+        rv = -1;
+        goto error;
+    }
+
+    rv = CRYPTO_memcmp(actual, mac, sizeof(actual)) != 0;
+
+error:
+
+    OPENSSL_cleanse(actual, sizeof(actual));
+
+    return rv;
+}
+
 /* Returns 1 if the packet does not authenticate, -1 on internal error. */
 static int kex_open(
     struct asft_crypto_ctx *ctx,
@@ -906,31 +920,14 @@ static int kex_open(
     uint8_t *ad,
     size_t ad_len
 ) {
-    int rv = -1;
-    uint8_t iv[CHACHA_IV_SIZE] = {0};
-    uint8_t mac[ASFT_KEY_MAC_LEN] = {0};
+    int rv;
 
-    memcpy(iv + CHACHA_COUNTER_SIZE, pkt->mac, sizeof(pkt->mac));
-    if (chacha20(pub, (uint8_t *) pkt->X448_pubkey, ASFT_X448_KEY_LEN, ctx->kex_enc_key[dir], iv))
-        goto error;
+    if (kex_decrypt(ctx, dir, pub, pkt))
+        return -1;
 
-    if (blake2s_mac(mac, sizeof(mac), ctx->kex_mac_key[dir],
-                    pub, ASFT_X448_KEY_LEN,
-                    ad, ad_len))
-        goto error;
-
-    if (CRYPTO_memcmp(mac, pkt->mac, sizeof(mac))) {
-        rv = 1;
-        goto error;
-    }
-
-    rv = 0;
-
-error:
-
+    rv = kex_verify(ctx, dir, pub, pkt->mac, ad, ad_len);
     if (rv)
         OPENSSL_cleanse(pub, ASFT_X448_KEY_LEN);
-    OPENSSL_cleanse(mac, sizeof(mac));
 
     return rv;
 }
@@ -1022,6 +1019,15 @@ static void kex_clear_pending(struct asft_crypto_ctx *ctx)
     ctx->kex_pkey = NULL;
 }
 
+void asft_crypto_kex_abort(struct asft_crypto_ctx *ctx)
+{
+    if (!ctx)
+        return;
+
+    kex_clear_pending(ctx);
+    ctx->pending_xnonce_valid = false;
+}
+
 void asft_crypto_ctx_free(struct asft_crypto_ctx *ctx)
 {
     if (!ctx)
@@ -1033,10 +1039,119 @@ void asft_crypto_ctx_free(struct asft_crypto_ctx *ctx)
     free(ctx);
 }
 
+int asft_crypto_ping_build(struct asft_crypto_ctx *ctx, asft_ping_pkt *ping)
+{
+    if (!ctx || !ping)
+        return -1;
+
+    /* A new ping replaces any unfinished exchange */
+    asft_crypto_kex_abort(ctx);
+
+    if (RAND_bytes(ctx->ping_nonce1, sizeof(ctx->ping_nonce1)) != 1) {
+        asft_error("Cannot generate ping nonce\n");
+        return -1;
+    }
+    ctx->ping_nonce1_valid = true;
+
+    memcpy(ping->nonce, ctx->ping_nonce1, sizeof(ping->nonce));
+
+    if (blake2s_mac(ping->mac, sizeof(ping->mac),
+                    ctx->ping_mac_key[ASFT_MSG_DIR_REQUEST],
+                    ctx->ping_nonce1, sizeof(ctx->ping_nonce1), NULL, 0))
+        return -1;
+
+    return 0;
+}
+
+int asft_crypto_pong_verify(struct asft_crypto_ctx *ctx, const asft_ping_pkt *pong)
+{
+    uint8_t data[ASFT_XNONCE_LEN];
+    uint8_t mac[CHACHA_KEY_SIZE] = {0};
+    int rv = -1;
+
+    if (!ctx || !pong || !ctx->ping_nonce1_valid)
+        return 1;
+
+    memcpy(data, ctx->ping_nonce1, ASFT_PING_NONCE_LEN);
+    memcpy(data + ASFT_PING_NONCE_LEN, pong->nonce, ASFT_PING_NONCE_LEN);
+
+    if (blake2s_mac(mac, sizeof(pong->mac),
+                    ctx->ping_mac_key[ASFT_MSG_DIR_RESPONSE],
+                    data, sizeof(data), NULL, 0))
+        goto error;
+
+    if (CRYPTO_memcmp(mac, pong->mac, sizeof(pong->mac))) {
+        rv = 1;
+        goto error;
+    }
+
+    memcpy(ctx->pending_xnonce, data, sizeof(data));
+    ctx->pending_xnonce_valid = true;
+    rv = 0;
+
+error:
+
+    OPENSSL_cleanse(mac, sizeof(mac));
+    OPENSSL_cleanse(data, sizeof(data));
+
+    return rv;
+}
+
+int asft_crypto_ping_respond(struct asft_crypto_ctx *ctx, asft_ping_pkt *pong,
+                             const asft_ping_pkt *ping)
+{
+    uint8_t data[ASFT_XNONCE_LEN];
+    uint8_t mac[CHACHA_KEY_SIZE] = {0};
+    int rv = -1;
+
+    if (!ctx || !pong || !ping)
+        return -1;
+
+    if (blake2s_mac(mac, sizeof(ping->mac),
+                    ctx->ping_mac_key[ASFT_MSG_DIR_REQUEST],
+                    (uint8_t *) ping->nonce, sizeof(ping->nonce), NULL, 0))
+        goto error;
+
+    if (CRYPTO_memcmp(mac, ping->mac, sizeof(ping->mac))) {
+        rv = 1;
+        goto error;
+    }
+
+    if (RAND_bytes(pong->nonce, sizeof(pong->nonce)) != 1) {
+        asft_error("Cannot generate pong nonce\n");
+        goto error;
+    }
+
+    memcpy(data, ping->nonce, ASFT_PING_NONCE_LEN);
+    memcpy(data + ASFT_PING_NONCE_LEN, pong->nonce, ASFT_PING_NONCE_LEN);
+
+    if (blake2s_mac(pong->mac, sizeof(pong->mac),
+                    ctx->ping_mac_key[ASFT_MSG_DIR_RESPONSE],
+                    data, sizeof(data), NULL, 0))
+        goto error;
+
+    memcpy(ctx->xnonce_ring[ctx->xnonce_ring_idx], data, sizeof(data));
+    ctx->xnonce_ring_idx = (ctx->xnonce_ring_idx + 1) % XNONCE_RING_SIZE;
+    if (ctx->xnonce_ring_cnt < XNONCE_RING_SIZE)
+        ctx->xnonce_ring_cnt++;
+
+    rv = 0;
+
+error:
+
+    OPENSSL_cleanse(mac, sizeof(mac));
+    OPENSSL_cleanse(data, sizeof(data));
+
+    return rv;
+}
+
 int asft_crypto_kex_request(struct asft_crypto_ctx *ctx, asft_key_pkt *req)
 {
     uint8_t pub[ASFT_X448_KEY_LEN];
     EVP_PKEY *pkey;
+
+    if (!ctx || !req || !ctx->pending_xnonce_valid)
+        return 1;
 
     kex_clear_pending(ctx);
 
@@ -1046,7 +1161,9 @@ int asft_crypto_kex_request(struct asft_crypto_ctx *ctx, asft_key_pkt *req)
         return 1;
     }
 
-    if (kex_seal(ctx, ASFT_MSG_DIR_REQUEST, req, pub, NULL, 0)) {
+    /* The request is bound to the nonce from the latest ping/pong */
+    if (kex_seal(ctx, ASFT_MSG_DIR_REQUEST, req, pub,
+                 ctx->pending_xnonce, sizeof(ctx->pending_xnonce))) {
         asft_error("Cannot build key exchange request\n");
         EVP_PKEY_free(pkey);
         return 1;
@@ -1063,14 +1180,17 @@ int asft_crypto_kex_accept(struct asft_crypto_ctx *ctx, const asft_key_pkt *resp
     uint8_t resp_pub[ASFT_X448_KEY_LEN] = {0};
     uint8_t key[SESSION_KEY_SIZE] = {0};
     uint8_t session_id[SESSION_ID_LEN] = {0};
+    uint8_t ad[ASFT_XNONCE_LEN + ASFT_X448_KEY_LEN] = {0};
     int rv = 1;
 
-    if (!ctx->kex_pkey)
+    if (!ctx || !resp || !ctx->kex_pkey || !ctx->pending_xnonce_valid)
         goto error;
 
-    /* The response is bound to the request public key */
-    if (kex_open(ctx, ASFT_MSG_DIR_RESPONSE, resp_pub, resp,
-                 ctx->kex_pub, sizeof(ctx->kex_pub)))
+    memcpy(ad, ctx->pending_xnonce, ASFT_XNONCE_LEN);
+    memcpy(ad + ASFT_XNONCE_LEN, ctx->kex_pub, ASFT_X448_KEY_LEN);
+
+    /* The response is bound to the pong nonce and the request public key */
+    if (kex_open(ctx, ASFT_MSG_DIR_RESPONSE, resp_pub, resp, ad, sizeof(ad)))
         goto error;
 
     if (kex_derive_session_key(key, session_id, ctx->kex_pkey, resp_pub,
@@ -1086,12 +1206,15 @@ int asft_crypto_kex_accept(struct asft_crypto_ctx *ctx, const asft_key_pkt *resp
     }
 
     kex_clear_pending(ctx);
+    ctx->pending_xnonce_valid = false;
+    ctx->ping_nonce1_valid = false;
     rv = 0;
 
 error:
 
     OPENSSL_cleanse(session_id, sizeof(session_id));
     OPENSSL_cleanse(key, sizeof(key));
+    OPENSSL_cleanse(ad, sizeof(ad));
 
     return rv;
 }
@@ -1102,40 +1225,79 @@ int asft_crypto_kex_respond(struct asft_crypto_ctx *ctx, asft_key_pkt *resp, con
     uint8_t pub[ASFT_X448_KEY_LEN] = {0};
     uint8_t key[SESSION_KEY_SIZE] = {0};
     uint8_t session_id[SESSION_ID_LEN] = {0};
+    uint8_t xnonce[ASFT_XNONCE_LEN] = {0};
+    uint8_t ad[ASFT_XNONCE_LEN + ASFT_X448_KEY_LEN] = {0};
     EVP_PKEY *pkey = NULL;
+    bool matched = false;
     int rv;
 
-    rv = kex_open(ctx, ASFT_MSG_DIR_REQUEST, req_pub, req, NULL, 0);
-    if (rv)
-        goto error;
+    if (!ctx || !resp || !req)
+        return -1;
 
-    rv = -1;
+    if (kex_decrypt(ctx, ASFT_MSG_DIR_REQUEST, req_pub, req)) {
+        rv = -1;
+        goto error;
+    }
+
+    /* Try the recent pong nonces, newest first */
+    for (size_t k = 0; k < ctx->xnonce_ring_cnt; k++) {
+        size_t i = (ctx->xnonce_ring_idx + XNONCE_RING_SIZE - 1 - k) % XNONCE_RING_SIZE;
+
+        rv = kex_verify(ctx, ASFT_MSG_DIR_REQUEST, req_pub, req->mac,
+                        ctx->xnonce_ring[i], ASFT_XNONCE_LEN);
+        if (rv < 0)
+            goto error;
+        if (rv == 0) {
+            memcpy(xnonce, ctx->xnonce_ring[i], sizeof(xnonce));
+            matched = true;
+            break;
+        }
+    }
+
+    if (!matched) {
+        asft_debug("Key exchange request: no matching nonce\n");
+        rv = 1;
+        goto error;
+    }
+
+    /* Each pong nonce authorizes exactly one key exchange */
+    OPENSSL_cleanse(ctx->xnonce_ring, sizeof(ctx->xnonce_ring));
+    ctx->xnonce_ring_idx = 0;
+    ctx->xnonce_ring_cnt = 0;
 
     pkey = kex_keygen(pub);
     if (!pkey) {
         asft_error("Cannot generate X448 key\n");
+        rv = -1;
         goto error;
     }
 
-    /* The response is bound to the request public key */
-    if (kex_seal(ctx, ASFT_MSG_DIR_RESPONSE, resp, pub, req_pub, sizeof(req_pub))) {
+    memcpy(ad, xnonce, ASFT_XNONCE_LEN);
+    memcpy(ad + ASFT_XNONCE_LEN, req_pub, ASFT_X448_KEY_LEN);
+
+    /* The response is bound to the pong nonce and the request public key */
+    if (kex_seal(ctx, ASFT_MSG_DIR_RESPONSE, resp, pub, ad, sizeof(ad))) {
         asft_error("Cannot build key exchange response\n");
+        rv = -1;
         goto error;
     }
 
     if (kex_derive_session_key(key, session_id, pkey, req_pub,
                                req_pub, pub)) {
         asft_error("Cannot derive session key\n");
+        rv = -1;
         goto error;
     }
 
     asft_debug_dump(session_id, sizeof(session_id), "Session id (node)");
 
-    /* Kept as a candidate until the gateway proves it holds the same key; oldest entry is overwritten */
-    memcpy(ctx->candidate_key[ctx->candidate_idx], key, sizeof(key));
-    ctx->candidate_idx = (ctx->candidate_idx + 1) % KEX_CANDIDATES;
-    if (ctx->candidate_cnt < KEX_CANDIDATES)
-        ctx->candidate_cnt++;
+    /* The fresh pong bound this exchange, so the key can be installed now */
+    if (session_set(ctx, key)) {
+        asft_error("Cannot set session key\n");
+        rv = -1;
+        goto error;
+    }
+    asft_debug("Session key established\n");
 
     rv = 0;
 
@@ -1143,6 +1305,9 @@ error:
 
     OPENSSL_cleanse(session_id, sizeof(session_id));
     OPENSSL_cleanse(key, sizeof(key));
+    OPENSSL_cleanse(xnonce, sizeof(xnonce));
+    OPENSSL_cleanse(ad, sizeof(ad));
+    OPENSSL_cleanse(req_pub, sizeof(req_pub));
     if (pkey)
         EVP_PKEY_free(pkey);
 

@@ -117,8 +117,10 @@ int asft_node_loop(void)
     while (1) {
         int rv = 0;
         asft_pkt pkt = {0}, resp = {0}, cresp = {0};
+        asft_ping_pkt ping_resp = {0};
         asft_pkt *cpkt = NULL;
         size_t pkt_len = 0, resp_len = 0;
+        void *tx_buf = &cresp;
 
         rv = asft_serial_receive((unsigned char**) &cpkt, &pkt_len);
         if (rv < 0) {
@@ -126,7 +128,8 @@ int asft_node_loop(void)
             return 1;
         }
         if (!rv || !cpkt ||
-            (pkt_len != sizeof(asft_key_pkt) &&
+            (pkt_len != sizeof(asft_ping_pkt) &&
+             pkt_len != sizeof(asft_key_pkt) &&
              pkt_len != sizeof(asft_pkt) - ASFT_BLOCK_LEN &&
              pkt_len != sizeof(asft_pkt))) {
             continue;
@@ -134,9 +137,20 @@ int asft_node_loop(void)
 
         asft_debug("Received %u bytes\n", pkt_len);
 
+        bool is_ping = false;
         bool is_key_exchange = false;
 
-        if (pkt_len == sizeof(asft_key_pkt)) {
+        if (pkt_len == sizeof(asft_ping_pkt)) {
+            rv = asft_crypto_ping_respond(gw.crypto_ctx, &ping_resp, (asft_ping_pkt *) cpkt);
+            if (rv) {
+                if (rv < 0)
+                    asft_error("Ping response failed\n");
+                else
+                    asft_debug("Ping rejected\n");
+                continue;
+            }
+            is_ping = true;
+        } else if (pkt_len == sizeof(asft_key_pkt)) {
             rv = asft_crypto_kex_respond(gw.crypto_ctx, (asft_key_pkt *) &cresp, (asft_key_pkt *) cpkt);
             if (rv) {
                 if (rv < 0)
@@ -148,7 +162,7 @@ int asft_node_loop(void)
             is_key_exchange = true;
         }
 
-        if (!is_key_exchange) {
+        if (!is_ping && !is_key_exchange) {
             rv = asft_decrypt_req(gw.crypto_ctx, &pkt, cpkt, pkt_len);
             if (rv) {
                 asft_debug("Decryption failed\n");
@@ -156,7 +170,11 @@ int asft_node_loop(void)
             }
         }
 
-        if (is_key_exchange) {
+        if (is_ping) {
+            asft_debug("Ping\n");
+            resp_len = sizeof(asft_ping_pkt);
+            tx_buf = &ping_resp;
+        } else if (is_key_exchange) {
             asft_debug("Key exchange request\n");
             resp_len = sizeof(asft_key_pkt);
         } else {
@@ -194,7 +212,7 @@ int asft_node_loop(void)
         if (resp_len) {
             asft_debug("Sending response %u bytes\n", resp_len);
 
-            if (asft_serial_send((unsigned char*) &cresp, resp_len) < 0) {
+            if (asft_serial_send((unsigned char*) tx_buf, resp_len) < 0) {
                 asft_error("Cannot send response\n");
                 return 1;
             }

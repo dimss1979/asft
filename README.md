@@ -6,6 +6,10 @@ Exchange files where TCP/IP just can't.
 
 ## Introduction
 
+> **Experimental software.** The wire format is not stable: any change may be
+> incompatible with earlier versions. The gateway and every node must always
+> run exactly the same version of `asft`.
+
 This software enables secure, unattended, multipoint, bidirectional file transfer over a severely constrained channel.
 Two or more Linux hosts exchange files automatically over a serial port.
 A wide range of transmission speeds and line types is supported.
@@ -325,6 +329,7 @@ Only three packet lengths appear on the line:
 |--------------|---------|---------|
 | Long         | 108 bytes | file fragment (100 bytes) and flags |
 | Short        | 8 bytes   | flags only |
+| Ping/pong    | 10 bytes  | 4-byte nonce and 6-byte MAC |
 | Key exchange | 68 bytes  | encrypted X448 public key and MAC |
 
 Data packets have this layout:
@@ -336,25 +341,39 @@ Data packets have this layout:
 | flags   | 1 byte  | |
 | data    | 100 bytes | long packets only |
 
-Key exchange packets have a distinct length, so they cannot be confused with data packets.
-Each packet is sent in a 3-byte frame (a COBS byte and two delimiters), so frames are 111, 71 and 11 bytes long.
+Key exchange and ping/pong packets have distinct lengths, so they cannot be confused with data packets.
+Each packet is sent in a 3-byte frame (a COBS byte and two delimiters), so frames are 111, 71, 13 and 11 bytes long.
 
 ### Session key exchange
 
-Packets are protected with a session key, which the gateway and the node establish by an X448 key exchange:
+Packets are protected with a session key, which the gateway and the node establish with a four-way exchange.
+A short ping/pong pair first proves that the peer is present and produces a fresh nonce; the X448 exchange is then bound to that nonce.
 
-1. The gateway sends an ephemeral X448 public key, encrypted and authenticated.
-2. The node answers with its own ephemeral public key, encrypted and authenticated.
-3. Both sides derive the session key from the X448 shared secret and both public keys.
+1. The gateway sends a ping: a 4-byte random nonce `xnonce1` and a 6-byte MAC.
+2. The node verifies the MAC, generates `xnonce2`, and answers with a pong: 4 bytes of `xnonce2` and a 6-byte MAC over both nonces.
+   Both sides now know `xnonce = xnonce1 || xnonce2`.
+   The node stores `xnonce` in a small ring of recent nonces.
+3. The gateway sends an ephemeral X448 public key, encrypted and authenticated, with `xnonce` included in the MAC.
+   The node tries the nonces in its ring; a match proves that the request belongs to the latest ping/pong.
+   The node clears the whole ring and answers with its own ephemeral public key.
+4. Both sides derive the session key from the X448 shared secret and both public keys.
+
+The ping is only 10 bytes, so an unanswered attempt costs far less than retransmitting the 68-byte X448 packet.
+If the pong or the X448 response is lost, the gateway starts the next attempt with a new ping.
+A fresh `xnonce1` is generated for every ping, including retries.
+A key exchange request that matches no stored nonce is dropped without a reply.
 
 A key exchange packet is 56 bytes of X448 public key followed by a 12-byte MAC.
 The public key is encrypted with ChaCha20, using the MAC itself as the 96-bit nonce in the IV; the 32-bit block counter is zero.
 The per-direction key exchange encryption and MAC keys are derived from the link key with HKDF when the crypto context is created.
-The request MAC covers the request public key; the response MAC also covers the request public key, binding the response to the request it answers.
+The request MAC covers the request public key and the ping/pong nonce; the response MAC also covers the request public key, binding the response to the request it answers.
 Only a holder of the link key can build or read a packet.
-The node does not trust a new session key until the first data packet protected with it arrives.
 
-The gateway starts an exchange whenever it has no session key for a node, and right after a successful exchange it sends that node its first data packet.
+Both ends install the new session key as soon as the X448 packet is processed: the gateway on a valid response and the node on a valid request.
+There is no separate session-key confirmation packet.
+If a replay or forgery leaves the two ends with different keys, data packets stop being answered and the gateway falls back to a fresh ping/pong exchange after its normal retry timeout.
+
+The gateway starts an exchange whenever it has no session key for a node, and when the packet counter of the current session is exhausted.
 
 ### Packet protection
 

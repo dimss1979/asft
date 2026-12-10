@@ -110,7 +110,7 @@ without hardware.
 * Config parser: duplicates, invalid keys, range errors, mode mismatches.
 * Crypto known-answer tests: HKDF outputs, counter permutation and inverse,
   a full X448 handshake between two contexts, tamper detection, replay
-  rejection, counter exhaustion, candidate-key switching.
+  rejection, counter exhaustion, ping/pong replay and nonce-ring clearing.
 
 ### 2.3 Integration tests
 
@@ -209,9 +209,11 @@ no compatible way to evolve the wire format.
 
 ### 4.5 Key exchange replay cache
 
-The node answers replayed key exchange requests, which lets an attacker churn
-the candidate ring (bounded, but noisy). A small request cache would drop
-replays cheaply.
+Key exchange requests are now bound to the nonce from a recent ping/pong, and
+the node clears its whole nonce ring when a request matches. Replaying a ping
+followed by its key exchange request can still repopulate the ring and install
+a fresh (useless) key, which only causes the gateway to re-handshake. A small
+replay cache of ping nonces, or a rate limit, would drop those cheaply.
 
 ### 4.6 Retention and delivery policy
 
