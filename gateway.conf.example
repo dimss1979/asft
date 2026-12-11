@@ -1,8 +1,8 @@
-# EXAMPLE ONLY. Do not use these values.
+# EXAMPLE ONLY. asft rejects these values.
 # Generate real keys with: ./asft -g
-# NETWORK_KEY must be identical on the gateway and every node.
-# Each node link has its own key. NODE01_KEY here must match
-# NODE01_KEY in node01.conf. Copy to a file without .example before use.
+# network_id below must be identical on the gateway and every node.
+# Each node link has its own key. The node01 key here must match
+# the gateway key in node01.conf. Copy to a file without .example before use.
 #
 # Sample configuration for gateway
 #
@@ -10,7 +10,7 @@
 debug 0
 mode gateway
 # Must match all nodes. Generate with: ./asft -g
-network_id NETWORK_KEY
+network_id t5HnXmRvNrLLm69yae8q3U5JjWQiCS/p5Jb84+bdwWY=
 port /dev/ttyUSB4 1200
 #serial_packet_loss 0.5
 retry_timeout 2
@@ -18,6 +18,6 @@ retry_timeout 2
 #retry_timeout_kex 1
 backoff_time_max 10
 
-node node01 NODE01_KEY
-#node node02 NODE02_KEY
-#node node03 NODE03_KEY
+node node01 6LQyTr8KrKbsHa+zkcvEsmL24EiDCbmho7eISrpWHWw=
+#node node02 5SQaWtmKF03/JABqXRYg0wsXHCa1MG8J0gi5ipNkOX8=
+#node node03 cKgTGG5sTZREDqy9p3qetpTPwUAjT5YpNjYe8OjBXZE=

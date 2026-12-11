@@ -360,6 +360,46 @@ int asft_crypto_key_valid(const char *b64)
     return rv;
 }
 
+/*
+ * Keys and network_id values printed in the documentation and in the
+ * *.conf.example files. They are public, so accepting them would silently
+ * give every user of an unedited example the same keys. The configuration
+ * parser rejects them; use ./asft -g to generate real values.
+ */
+static const char *const example_keys[] = {
+    /* network_id example */
+    "t5HnXmRvNrLLm69yae8q3U5JjWQiCS/p5Jb84+bdwWY=",
+    /* node01 link key example */
+    "6LQyTr8KrKbsHa+zkcvEsmL24EiDCbmho7eISrpWHWw=",
+    /* node02 link key example */
+    "5SQaWtmKF03/JABqXRYg0wsXHCa1MG8J0gi5ipNkOX8=",
+    /* node03 link key example */
+    "cKgTGG5sTZREDqy9p3qetpTPwUAjT5YpNjYe8OjBXZE=",
+};
+
+int asft_crypto_key_is_example(const char *b64)
+{
+    uint8_t key[ASFT_KEY_LEN];
+    uint8_t example[ASFT_KEY_LEN];
+    int rv = 0;
+
+    if (!b64 || asft_crypto_key_decode(b64, key))
+        return 0;
+
+    for (size_t i = 0; i < sizeof(example_keys) / sizeof(example_keys[0]); i++) {
+        if (!asft_crypto_key_decode(example_keys[i], example) &&
+            !memcmp(key, example, ASFT_KEY_LEN)) {
+            rv = 1;
+            break;
+        }
+    }
+
+    OPENSSL_cleanse(key, sizeof(key));
+    OPENSSL_cleanse(example, sizeof(example));
+
+    return rv;
+}
+
 struct asft_crypto_ctx *asft_crypto_ctx_init(const char *key_b64, const char *network_id_b64)
 {
     struct asft_crypto_ctx *ctx;

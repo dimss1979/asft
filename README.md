@@ -95,14 +95,14 @@ Gateway (`gateway.conf`):
 ```
 debug 0
 mode gateway
-network_id NETWORK_KEY
+network_id t5HnXmRvNrLLm69yae8q3U5JjWQiCS/p5Jb84+bdwWY=
 port /dev/ttyUSB0 1200
 retry_timeout 2
 backoff_time_max 60
 
-node node01 NODE01_KEY
-#node node02 NODE02_KEY
-#node node03 NODE03_KEY
+node node01 6LQyTr8KrKbsHa+zkcvEsmL24EiDCbmho7eISrpWHWw=
+#node node02 5SQaWtmKF03/JABqXRYg0wsXHCa1MG8J0gi5ipNkOX8=
+#node node03 cKgTGG5sTZREDqy9p3qetpTPwUAjT5YpNjYe8OjBXZE=
 ```
 
 Node (`node01.conf`):
@@ -110,18 +110,19 @@ Node (`node01.conf`):
 ```
 debug 0
 mode node
-network_id NETWORK_KEY
+network_id t5HnXmRvNrLLm69yae8q3U5JjWQiCS/p5Jb84+bdwWY=
 port /dev/ttyUSB1 1200
-gateway gw NODE01_KEY
+gateway gw 6LQyTr8KrKbsHa+zkcvEsmL24EiDCbmho7eISrpWHWw=
 ```
 
-Replace the placeholders with keys from `./asft -g`. The placeholders are not valid keys and are rejected.
+These are example values. They are public and `asft` rejects them, so generate
+real keys with `./asft -g` and use those instead.
 
 Debug logging is intended for troubleshooting and should stay `debug 0` in normal operation. When enabled, each successful key exchange logs a short session ID derived from the public key-exchange transcript (both public keys), so the gateway and node logs can be correlated. The ID is not derived from the session key and does not expose key material.
 
-* `NETWORK_KEY` is the same in every file.
-* `NODE01_KEY` is the same in the gateway's `node node01` line and in node01's `gateway` line.
-* `NODE02_KEY` and `NODE03_KEY` are different keys, each used by its own node.
+* `t5HnXmRvNrLLm69yae8q3U5JjWQiCS/p5Jb84+bdwWY=` is the `network_id` and is the same in every file.
+* `6LQyTr8KrKbsHa+zkcvEsmL24EiDCbmho7eISrpWHWw=` is the same in the gateway's `node node01` line and in node01's `gateway` line.
+* `5SQaWtmKF03/JABqXRYg0wsXHCa1MG8J0gi5ipNkOX8=` and `cKgTGG5sTZREDqy9p3qetpTPwUAjT5YpNjYe8OjBXZE=` are different keys, each used by its own node.
 
 Ready-made templates are provided as `gateway.conf.example` and `node01.conf.example` (also `node02`, `node03`).
 Copy one without the `.example` suffix and edit it. Real configuration files are ignored by git.
@@ -138,7 +139,8 @@ Run `-c` on both ends:
 1a62bab27150946f gw
 ```
 
-The fingerprints must match, even though the labels differ.
+The fingerprints must match, even though the labels differ. Your fingerprint
+depends on your keys, so it will differ from the example above.
 A mismatch means the link key or `network_id` is different in the two files. Fix it before continuing.
 
 ### 4. Create directories

@@ -163,6 +163,10 @@ static int read_config_file(char *filename)
                 asft_error("Invalid network_id on line %i: expected base64 256 bit key\n", line_number);
                 goto error;
             }
+            if (asft_crypto_key_is_example(id)) {
+                asft_error("network_id on line %i is an example value; don't use example, generate a real one yourself with ./asft -g\n", line_number);
+                goto error;
+            }
             network_id = strdup(id);
             if (!network_id) {
                 asft_error("Cannot allocate network_id on line %i\n", line_number);
@@ -243,6 +247,10 @@ static int read_config_file(char *filename)
                 asft_error("Invalid node key on line %i: expected base64 256 bit key\n", line_number);
                 goto error;
             }
+            if (asft_crypto_key_is_example(key)) {
+                asft_error("node key on line %i is an example value; don't use example, generate a real one yourself with ./asft -g\n", line_number);
+                goto error;
+            }
             if (cfg_key_add("node", label, key)) {
                 asft_error("Cannot record node key on line %i\n", line_number);
                 goto error;
@@ -264,6 +272,10 @@ static int read_config_file(char *filename)
             }
             if (asft_crypto_key_valid(key)) {
                 asft_error("Invalid gateway key on line %i: expected base64 256 bit key\n", line_number);
+                goto error;
+            }
+            if (asft_crypto_key_is_example(key)) {
+                asft_error("gateway key on line %i is an example value; don't use example, generate a real one yourself with ./asft -g\n", line_number);
                 goto error;
             }
             if (cfg_key_add("gateway", NULL, key)) {

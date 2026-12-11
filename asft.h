@@ -141,6 +141,8 @@ enum asft_msg_dir {
 int asft_crypto_generate_key(char *out, size_t out_len);
 int asft_crypto_key_decode(const char *b64, uint8_t out[ASFT_KEY_LEN]);
 int asft_crypto_key_valid(const char *b64);
+/* True for keys published in the documentation and example config files. */
+int asft_crypto_key_is_example(const char *b64);
 
 struct asft_crypto_ctx;
 
