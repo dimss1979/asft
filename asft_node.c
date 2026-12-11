@@ -168,6 +168,9 @@ int asft_node_loop(void)
                 asft_debug("Decryption failed\n");
                 continue;
             }
+
+            /* A live session makes any buffered ping/pong nonce stale */
+            asft_crypto_xnonce_clear(gw.crypto_ctx);
         }
 
         if (is_ping) {

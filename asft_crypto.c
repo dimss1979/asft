@@ -1145,6 +1145,33 @@ error:
     return rv;
 }
 
+size_t asft_crypto_xnonce_clear(struct asft_crypto_ctx *ctx)
+{
+    size_t discarded;
+
+    if (!ctx)
+        return 0;
+
+    discarded = ctx->xnonce_ring_cnt;
+    if (!discarded)
+        return 0;
+
+    /*
+     * A successfully authenticated data packet proves that this session is
+     * live. Any nonce still buffered was answered before that packet and its
+     * key exchange never followed, so it can only come from a forged or
+     * replayed ping.
+     */
+    asft_debug("Discarding %zu forged or replayed ping/pong nonce(s) after data packet\n",
+               discarded);
+
+    OPENSSL_cleanse(ctx->xnonce_ring, sizeof(ctx->xnonce_ring));
+    ctx->xnonce_ring_idx = 0;
+    ctx->xnonce_ring_cnt = 0;
+
+    return discarded;
+}
+
 int asft_crypto_kex_request(struct asft_crypto_ctx *ctx, asft_key_pkt *req)
 {
     uint8_t pub[ASFT_X448_KEY_LEN];

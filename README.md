@@ -362,6 +362,7 @@ The ping is only 10 bytes, so an unanswered attempt costs far less than retransm
 If the pong or the X448 response is lost, the gateway starts the next attempt with a new ping.
 A fresh `xnonce1` is generated for every ping, including retries.
 A key exchange request that matches no stored nonce is dropped without a reply.
+Once a data packet authenticates under the current session key, the node clears any nonces still buffered; by then they can only be leftovers from forged or replayed pings.
 
 A key exchange packet is 56 bytes of X448 public key followed by a 12-byte MAC.
 The public key is encrypted with ChaCha20, using the MAC itself as the 96-bit nonce in the IV; the 32-bit block counter is zero.

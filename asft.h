@@ -165,6 +165,11 @@ int asft_crypto_pong_verify(struct asft_crypto_ctx *ctx, const asft_ping_pkt *po
 /* Node: verify a ping, build a pong and remember the resulting xnonce. */
 int asft_crypto_ping_respond(struct asft_crypto_ctx *ctx, asft_ping_pkt *pong,
                              const asft_ping_pkt *ping);
+/*
+ * Node: forget buffered ping/pong nonces after a data packet authenticates.
+ * Returns the number of nonces discarded (they can only be forged or replayed).
+ */
+size_t asft_crypto_xnonce_clear(struct asft_crypto_ctx *ctx);
 
 /*
  * Session key exchange (X448), bound to the xnonce from the ping/pong.
