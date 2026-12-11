@@ -14,6 +14,8 @@ static struct asft_peer *peer_first = NULL;
 static unsigned int peer_cnt = 0;
 
 static int retry_timeout = 5;
+static int retry_timeout_ping = -1;
+static int retry_timeout_kex = -1;
 static uint32_t backoff_time_max = 60;
 
 static void apply_backoff(struct asft_peer *n)
@@ -237,12 +239,15 @@ int asft_gateway_loop(void)
         bool keep_talking = false;
         struct asft_pkt_flags req_flags = {0};
         void *tx_buf = &cpkt;
+        int retry_timeout_cur = retry_timeout;
 
         if (!n->session_key_established) {
             if (!n->kex_ping_done) {
                 asft_debug("Sending ping to node '%s'\n", n->label);
                 pkt_len = sizeof(asft_ping_pkt);
                 tx_buf = &ppkt;
+                if (retry_timeout_ping >= 0)
+                    retry_timeout_cur = retry_timeout_ping;
 
                 if (asft_crypto_ping_build(n->crypto_ctx, &ppkt)) {
                     asft_error("Node '%s' cannot build ping\n", n->label);
@@ -252,6 +257,8 @@ int asft_gateway_loop(void)
                 asft_debug("Sending key exchange request to node '%s'\n", n->label);
                 pkt_len = sizeof(asft_key_pkt);
                 tx_buf = &kpkt;
+                if (retry_timeout_kex >= 0)
+                    retry_timeout_cur = retry_timeout_kex;
 
                 if (asft_crypto_kex_request(n->crypto_ctx, &kpkt)) {
                     asft_error("Node '%s' cannot build key exchange request\n", n->label);
@@ -297,7 +304,7 @@ int asft_gateway_loop(void)
 
         bool got_response = false;
         bool error_seen = false;
-        timeout = asft_now() + retry_timeout * 1000;
+        timeout = asft_now() + retry_timeout_cur * 1000;
         while(timeout > asft_now() && !got_response) {
             rv = asft_serial_receive((unsigned char**) &cresp, &rx_packet_len);
             if (rv < 0) {
@@ -450,6 +457,16 @@ error:
 void asft_gateway_set_retry_timeout(int new_timeout)
 {
     retry_timeout = new_timeout;
+}
+
+void asft_gateway_set_retry_timeout_ping(int new_timeout)
+{
+    retry_timeout_ping = new_timeout;
+}
+
+void asft_gateway_set_retry_timeout_kex(int new_timeout)
+{
+    retry_timeout_kex = new_timeout;
 }
 
 void asft_gateway_set_backoff_time_max(uint32_t new_backoff_time_max)

@@ -248,6 +248,18 @@ In Debian, the user must be a member of the "dialout" group.
 
 If exceeded, the packet will be retransmitted.
 
+### retry_timeout_ping
+
+(gateway only) Wait for a pong for the specified amount of seconds.
+
+When set, overrides `retry_timeout` for ping packets. Ping packets are much shorter than data packets and usually take much less time to transmit, so on a very slow channel this can be set lower than `retry_timeout` to retry a ping sooner instead of waiting the full data timeout.
+
+### retry_timeout_kex
+
+(gateway only) Wait for a key exchange response for the specified amount of seconds.
+
+When set, overrides `retry_timeout` for key exchange packets. Key exchange packets are shorter than data packets and usually take less time to transmit, so on a very slow channel this can be set lower than `retry_timeout` to retry a key exchange sooner instead of waiting the full data timeout.
+
 ### backoff_time_max
 
 (gateway only) Maximum backoff time in seconds (default: 60).

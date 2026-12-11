@@ -195,6 +195,20 @@ static int read_config_file(char *filename)
                 goto error;
             }
             asft_gateway_set_retry_timeout(atoi(retry_timeout));
+        } else if (!strcmp(token, "retry_timeout_ping")) {
+            char *retry_timeout = strtok(NULL, delimiters);
+            if (!retry_timeout) {
+                asft_error("No ping retry timeout specified on line %i\n", line_number);
+                goto error;
+            }
+            asft_gateway_set_retry_timeout_ping(atoi(retry_timeout));
+        } else if (!strcmp(token, "retry_timeout_kex")) {
+            char *retry_timeout = strtok(NULL, delimiters);
+            if (!retry_timeout) {
+                asft_error("No key exchange retry timeout specified on line %i\n", line_number);
+                goto error;
+            }
+            asft_gateway_set_retry_timeout_kex(atoi(retry_timeout));
         } else if (!strcmp(token, "backoff_time_max")) {
             char *backoff_time_max = strtok(NULL, delimiters);
             if (!backoff_time_max) {

@@ -14,6 +14,8 @@ network_id NETWORK_KEY
 port /dev/ttyUSB4 1200
 #serial_packet_loss 0.5
 retry_timeout 2
+#retry_timeout_ping 1
+#retry_timeout_kex 1
 backoff_time_max 10
 
 node node01 NODE01_KEY

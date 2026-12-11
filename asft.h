@@ -332,6 +332,8 @@ int asft_gateway_init_crypto(char *network_id);
 void asft_gateway_deinit_crypto(void);
 int asft_gateway_print_peers(void);
 void asft_gateway_set_retry_timeout(int new_timeout);
+void asft_gateway_set_retry_timeout_ping(int new_timeout);
+void asft_gateway_set_retry_timeout_kex(int new_timeout);
 void asft_gateway_set_backoff_time_max(uint32_t new_backoff_time_max);
 
 #endif /* _ASFT_H_ */
