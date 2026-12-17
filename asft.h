@@ -23,9 +23,9 @@
 
 /*
  * The gateway retries an unanswered request this many times before clearing
- * the session. The first attempt plus those retries is the maximum number of
- * packet counters a node can miss before a rekey, so the node bounds accepted
- * counter jumps by ASFT_COUNTER_RETRY_MAX (see asft_decrypt_req()).
+ * the session. Including the first attempt, this bounds the packet counter
+ * jump a node must accept before a rekey, so asft_decrypt_req() rejects jumps
+ * larger than ASFT_COUNTER_RETRY_MAX (the first attempt plus retries).
  */
 #define ASFT_MAX_NO_RESPONSE   3
 #define ASFT_COUNTER_RETRY_MAX (ASFT_MAX_NO_RESPONSE + 1)
@@ -130,7 +130,7 @@ enum asft_msg_dir {
     ASFT_MSG_DIR_COUNT
 };
 
-/* Short fingerprint over all derived link keys, used by -c. */
+/* Short fingerprint over derived message and key exchange keys, used by -c. */
 #define ASFT_FINGERPRINT_LEN     8
 #define ASFT_FINGERPRINT_HEX_LEN (ASFT_FINGERPRINT_LEN * 2)
 
@@ -141,7 +141,7 @@ enum asft_msg_dir {
 int asft_crypto_generate_key(char *out, size_t out_len);
 int asft_crypto_key_decode(const char *b64, uint8_t out[ASFT_KEY_LEN]);
 int asft_crypto_key_valid(const char *b64);
-/* True for keys published in the documentation and example config files. */
+/* True for keys published in the example config files. */
 int asft_crypto_key_is_example(const char *b64);
 
 struct asft_crypto_ctx;

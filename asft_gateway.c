@@ -43,7 +43,10 @@ static void reset_backoff(struct asft_peer *n)
     n->pause_until = 0;
 }
 
-/* Drop any session and pending exchange; the next attempt starts with a ping. */
+/*
+ * Clear the peer's session flags and abort any pending exchange; the next
+ * attempt starts with a ping.
+ */
 static void start_handshake(struct asft_peer *n)
 {
     n->session_key_established = false;

@@ -18,12 +18,12 @@
 #define CHACHA_COUNTER_SIZE 4
 
 /*
- * OpenSSL's ChaCha20 IV is 128 bits: a block counter followed by a nonce.
- * Data packets put their packet counter in the rightmost nonce byte; the key
- * exchange uses the standard 32-bit counter plus 96-bit nonce layout.
+ * OpenSSL's ChaCha20 IV is 128 bits: a 32-bit block counter followed by a
+ * 96-bit nonce. Data packets put their packet counter in the rightmost nonce
+ * byte; the key exchange uses the 12-byte MAC as the whole nonce.
  */
 
-/* The packet counter is the only nonce byte (inside the ChaCha20 64-bit nonce) */
+/* The packet counter is the only nonce byte (inside the ChaCha20 96-bit nonce) */
 #define COUNTER_MAX      255
 
 #define SESSION_KEY_SIZE 32
@@ -173,7 +173,7 @@ error:
 }
 
 /*
- * Build a ChaCha20 IV with the packet counter in the nonce area. The 64-bit
+ * Build a ChaCha20 IV with the packet counter in the nonce area. The 32-bit
  * block counter stays zero and OpenSSL advances it for every 64-byte block.
  * The counter goes into the rightmost byte of the 128-bit IV.
  */
@@ -361,10 +361,10 @@ int asft_crypto_key_valid(const char *b64)
 }
 
 /*
- * Keys and network_id values printed in the documentation and in the
- * *.conf.example files. They are public, so accepting them would silently
- * give every user of an unedited example the same keys. The configuration
- * parser rejects them; use ./asft -g to generate real values.
+ * Keys and network_id values used in the *.conf.example files. They are
+ * public, so accepting them would silently give every user of an unedited
+ * example the same keys. The configuration parser rejects them; use
+ * ./asft -g to generate real values.
  */
 static const char *const example_keys[] = {
     /* network_id example */
@@ -640,7 +640,7 @@ bool asft_crypto_session_exhausted(struct asft_crypto_ctx *ctx)
  * the counter passed through a keyed permutation (see derive_ctr_perm), with
  * a different permutation for each direction. flags and data are encrypted
  * with ChaCha20 (nonce = real counter, in the rightmost byte of the IV;
- * the 64-bit block counter stays zero), then the tag is the BLAKE2s-MAC over
+ * the 32-bit block counter stays zero), then the tag is the BLAKE2s-MAC over
  * counter and the ciphertext, truncated to ASFT_TAG_LEN. Keys are per session
  * and per direction. A response reuses the counter of the request it answers.
  */
@@ -869,7 +869,8 @@ int asft_verify_msg_hdr(
  * to the request.
  *
  * The session key is HKDF over the X448 shared secret, salted with both
- * public keys. Both ends install it as soon as the X448 packet is processed.
+ * public keys. The gateway installs it when it accepts the response; the node
+ * installs it when it builds the response.
  */
 
 _Static_assert(CHACHA_COUNTER_SIZE + ASFT_KEY_MAC_LEN == CHACHA_IV_SIZE,
@@ -894,7 +895,7 @@ static int kex_seal(
                     ad, ad_len))
         goto error;
 
-    /* The MAC authenticates the key and doubles as the ChaCha20 IV. */
+    /* The MAC authenticates the key and fills the ChaCha20 nonce. */
     memcpy(iv + CHACHA_COUNTER_SIZE, pkt->mac, sizeof(pkt->mac));
     if (chacha20(pkt->X448_pubkey, plain, sizeof(plain), ctx->kex_enc_key[dir], iv))
         goto error;
