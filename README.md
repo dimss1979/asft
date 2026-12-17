@@ -1,49 +1,49 @@
-# Automated Serial File Transfer (asft)
+# asft — Automated Serial File Transfer
 
-A modern-style replacement for XMODEM/UUCP-style workflows: secure, unattended, bidirectional file transfer over constrained serial links where TCP/IP is not practical.
+`asft` moves files between Linux machines over a serial connection. It is meant
+for links where TCP/IP is unavailable or impractical, such as RS-485, RS-232,
+USB-to-serial adapters, modems, or radio serial links. It can also use a
+pseudo-terminal device, for example to talk to a software modem.
 
-## Overview
+The network is a star: one **gateway** talks to one or more **nodes**. The
+gateway starts every exchange and the nodes reply. Files are transferred in
+both directions, and transfers resume if the link drops while both processes
+keep running.
 
-`asft` exchanges files between a Linux **gateway** and one or more Linux **nodes** over a serial connection (for example RS-485, RS-232/UART, some modems or radio serial links). The network is a **star**: a single gateway initiates all communication, and nodes respond only to gateway requests.
+`asft` is experimental. The wire format changes between versions, so run the
+same `asft` binary on the gateway and all nodes.
 
-Key points (high level):
+## Requirements
 
-- **Serial assumptions:** 8N1, half-duplex by default in typical setups (full-duplex may be supported depending on hardware), default on-the-wire frame size is **111 bytes** (108-byte payload region + 3 bytes framing).
-- **Unattended operation:** designed for automatic transfers; file transfer can resume across connectivity loss while the processes keep running.
-- **Multipoint:** one gateway can talk to multiple nodes if the medium allows.
-- **Experimental:** the wire format is **not stable**. Gateway and all nodes must run the **same version** of `asft`.
-
-For security and protocol/design background, see [DESIGN.md](DESIGN.md).
+- Linux
+- OpenSSL 3.x development files
+- A serial device accessible by the user running `asft`
 
 ## Build
-
-Requirements: OpenSSL 3.x development headers.
 
 ```sh
 make
 ```
 
-Clean build artifacts with `make clean`. You can override `CC`, `CFLAGS`, `LDFLAGS`, and `LDLIBS` on the make command line if needed.
+`make clean` removes build artifacts.
 
 ## Quick start
 
-Full step-by-step instructions (keys, config files, verification, directories, running, safe file sending) are in [USAGE.md](USAGE.md).
+1. Generate keys with `./asft -g`: one `network_id` for the whole network, and
+   one link key for each gateway–node pair.
+2. Copy `gateway.conf.example` and `node01.conf.example` to files without the
+   `.example` suffix, then fill in the keys and serial ports. Add more `node`
+   lines on the gateway for additional nodes.
+3. Check each link with `./asft -c <config>` on both ends and confirm the
+   fingerprints match.
+4. Create the `to_<label>` and `from_<label>` directories in the working
+   directory on each machine.
+5. Run `./asft <config>` on the gateway and on every node.
 
-At a glance:
-
-1. Generate keys with `./asft -g` (one `network_id` for the network, plus one link key per gateway–node link).
-2. Create `gateway.conf` / node configs from the provided `*.conf.example` files and set keys/ports.
-3. Verify each link with `./asft -c <config>` and confirm matching fingerprints on both ends.
-4. Create `to_<label>` / `from_<label>` directories in the working directory, then run `./asft <config>` on each host.
-
-## Documentation
-
-- [USAGE.md](USAGE.md) — build details, CLI, keys, configuration, verification, directories, running, sending files, options reference, operational notes
-- [DESIGN.md](DESIGN.md) — overview, protocol/data flow (high level), security model, limits and non-goals, design notes
-- [PLAN.md](PLAN.md) — roadmap / development notes (separate)
-- Examples: `gateway.conf.example`, `node01.conf.example`, `node02.conf.example`, `node03.conf.example`
-- License: [LICENSE](LICENSE)
+See [USAGE.md](USAGE.md) for the full setup guide and configuration reference.
+See [DESIGN.md](DESIGN.md) for how it works and the security model.
+`PLAN.md` contains development notes.
 
 ## License
 
-Released under the ISC License. See [LICENSE](LICENSE).
+ISC License. See [LICENSE](LICENSE).

@@ -1,10 +1,14 @@
-# Usage
+# Using asft
 
-## Prerequisites
+This guide covers setting up a gateway and its nodes, running transfers, and
+all configuration options.
 
-- Linux with a serial (or USB-serial) port accessible to the `asft` process.
-- OpenSSL 3.x development libraries are required to build (see [Build](#build)).
-- On Debian (and some other distros), add your user to the `dialout` group to access serial devices. Re-login after changing group membership.
+## Requirements
+
+- Linux with a serial or USB-to-serial port.
+- OpenSSL 3.x development headers to build.
+- Permission to open the serial device. On Debian and similar systems, add
+  your user to the `dialout` group and log in again.
 
 ## Build
 
@@ -12,202 +16,252 @@
 make
 ```
 
-Clean build artifacts:
-
-```sh
-make clean
-```
-
-You can override build variables if needed:
-
-```sh
-make CC=clang CFLAGS="..." LDFLAGS="..." LDLIBS="..."
-```
+Use `make clean` to remove build artifacts. `CC`, `CFLAGS`, `LDFLAGS`, and
+`LDLIBS` can be overridden on the `make` command line.
 
 ## Command line
 
-- Run with a config file:
-  ```sh
-  ./asft <config_file>
-  ```
-- Check config and print link fingerprints (no serial port opened, no transfers):
-  ```sh
-  ./asft -c <config_file>
-  ```
-  Example output:
-  ```text
-  1a62bab27150946f node01
-  ```
-- Generate a new random 256-bit key (base64):
-  ```sh
-  ./asft -g
-  ```
+```sh
+./asft <config_file>        # run
+./asft -c <config_file>     # check config and print link fingerprint
+./asft -g                   # generate a key
+```
 
-## Keys (practical rules)
+`-c` does not open the serial port or transfer anything. It prints the
+fingerprint derived from the link's keys and `network_id`, for example:
 
-`asft` uses two kinds of keys:
+```text
+1a62bab27150946f node01
+```
 
-- **`network_id`**: one per network, the same in every config file. It is used as HKDF salt (not a secret) and must be unique to your network.
-- **Link key**: one per gateway–node link. It appears in exactly two files: the gateway’s `node ...` line and that node’s `gateway ...` line.
+The label at the end differs on each side; the fingerprint must be the same.
 
-Example: a gateway with three nodes needs four keys total (one `network_id` + three link keys).
+## Set up keys
 
-Generate each key with:
+There are two kinds of keys:
+
+- **`network_id`**: one per network. It appears in every config file and must
+  be the same everywhere. It is used as a key-derivation salt, not as a secret.
+- **Link key**: one per gateway–node link. The same key appears in the
+  gateway's `node` line and that node's `gateway` line.
+
+A gateway with three nodes needs four keys: one `network_id` and three link
+keys. Generate each one separately:
 
 ```sh
 ./asft -g
 ```
 
-Rules:
+Keys are 256-bit values in base64 (44 characters). Both ends of a link must
+use the same link key. Every node entry on a gateway must have a distinct link
+key and label, and `network_id` must differ from every link key. `asft` refuses
+configs that break these rules, including the placeholder keys in the example
+files.
 
-- Both ends of a link must use the same link key.
-- All `node` lines in one gateway config must use different keys and different labels.
-- `network_id` must differ from every link key.
+## Configure the gateway and nodes
 
-`asft` rejects configs that violate these rules. Example/placeholder values published in docs are rejected; generate real keys.
-
-## Configuration files
-
-Start from the provided examples:
+Start from the example files:
 
 - `gateway.conf.example`
-- `node01.conf.example`, `node02.conf.example`, `node03.conf.example`
+- `node01.conf.example`
+- `node02.conf.example`
+- `node03.conf.example`
 
-Copy an example without the `.example` suffix and edit it. Real configuration files are ignored by git in this repository.
+Copy each to a file without `.example` and edit it. Real config files are
+ignored by git in this repository.
 
-For conceptual/background details (roles, security notes, behavior), see [DESIGN.md](DESIGN.md). For the full option reference, see [Configuration options](#configuration-options) below.
+A gateway config looks like this:
 
-## Verify links (`-c`)
+```text
+debug 0
+mode gateway
+network_id <network key>
+port /dev/ttyUSB0 1200
+retry_timeout 2
+backoff_time_max 60
 
-Run `-c` on both ends of each link:
+node node01 <link key for node01>
+node node02 <link key for node02>
+```
+
+A node config looks like this:
+
+```text
+debug 0
+mode node
+network_id <network key>
+port /dev/ttyUSB1 1200
+gateway gw <link key for this node>
+```
+
+Each `node` and `gateway` entry has a label and a key. The labels determine the
+directory names used to exchange files. The gateway's `node node01 ...` key
+must match node01's `gateway gw ...` key.
+
+## Verify the configuration
+
+Run `-c` on both ends of every link:
 
 ```sh
 ./asft -c gateway.conf
 ./asft -c node01.conf
 ```
 
-The fingerprints must match even though labels differ. Example:
+The fingerprints must match:
 
 ```text
-1a62bab27150946f node01
-1a62bab27150946f gw
+gateway: 1a62bab27150946f node01
+node01:  1a62bab27150946f gw
 ```
 
-If fingerprints do not match, the link key or `network_id` differs between the two files. Fix the configs before running transfers.
+If they differ, the link key or `network_id` does not match between the two
+files.
 
-## Directories
+## Create transfer directories
 
-Directory names are derived from peer labels: `to_<label>` and `from_<label>`. Create them in the working directory from which you run `asft`.
+Create directories in the working directory where `asft` will run. For a
+gateway with nodes `node01`, `node02`, and `node03`:
 
-Examples:
+```sh
+mkdir -p from_node01 from_node02 from_node03
+mkdir -p to_node01 to_node02 to_node03
+```
 
-- Gateway with three nodes (`node01`, `node02`, `node03`):
-  ```sh
-  mkdir -p from_node01 from_node02 from_node03
-  mkdir -p to_node01 to_node02 to_node03
-  ```
-- Node with gateway label `gw`:
-  ```sh
-  mkdir -p from_gw to_gw
-  ```
+For a node whose gateway label is `gw`:
 
-Data flow (once): a file placed in the gateway’s `to_node01` arrives in node01’s `from_gw`. A file placed in node01’s `to_gw` arrives in the gateway’s `from_node01`.
+```sh
+mkdir -p from_gw to_gw
+```
 
-## Start
+A file placed in the gateway's `to_node01` is delivered to node01's `from_gw`.
+A file placed in node01's `to_gw` is delivered to the gateway's `from_node01`.
 
-Run on each host with its own config file:
+## Run
+
+Start `asft` on the gateway and on each node with its own config:
 
 ```sh
 ./asft gateway.conf
 ./asft node01.conf
 ```
 
-You can run manually or under a supervisor such as `systemd` or `procd`. There is no built-in daemonize option.
+`asft` runs in the foreground and has no daemon mode. Use `systemd`, `procd`,
+or another supervisor if you want it started and restarted automatically.
 
-## Sending files (safe pickup)
+## Sending files safely
 
-`asft` picks up a file as soon as it appears under a normal name in a `to_<label>` directory. To avoid sending a half-written file, prefer these approaches (best first):
+`asft` sends any normal file as soon as it appears in a `to_<label>`
+directory. If you write directly to the final filename, `asft` can pick up a
+partially written file.
 
-1. **Best:** create a temporary file whose name begins with a dot (for example `.report.tmp`) in the same `to_<label>` directory, write to it, then rename it to the final name. Dotfiles are ignored by `asft`, and a rename within the same directory is atomic.
-2. **Second best:** write the file in another directory on the same filesystem, then move it into `to_<label>`. A move across filesystems is often a copy and is not atomic.
-3. **Not recommended:** write the file directly under its final name in `to_<label>`. `asft` may pick it up before writing is finished.
+To avoid this, create a temporary dotfile in the same directory, write the
+whole file, then rename it to the final name:
 
-Notes:
+```sh
+# In the gateway's to_node01 directory:
+$EDITOR .report.tmp
+mv .report.tmp report.txt
+```
 
-- Symlinks are not transferred.
-- Multiple files are sent in ascending `ctime` order (the file made available/moved in first is sent first).
+Dotfiles are ignored, and renaming within the same directory is atomic. Moving
+a completed file in from another directory on the same filesystem also works.
+Writing directly to the final name is not recommended.
 
-## Configuration options
+Other behavior to know:
 
-Options are set in the config file (one per line). Comments start with `#`.
+- Only readable regular files are sent. Symlinks are skipped.
+- Files are sent in ascending `ctime` order: the file made available first is
+  sent first.
+- The default maximum file size is 1,000,000 bytes.
+- Files whose names begin with a dot are ignored when sending and rejected on
+  receipt.
+- Files whose names contain `/`, `\`, or control characters are skipped.
+
+## Configuration reference
+
+Options go one per line in the config file. Lines starting with `#` are
+comments.
 
 ### `debug`
 
-Set to `1` for more verbose logging. For normal operation use `0`. When debug logging is enabled, successful key exchanges may log a short session ID derived from the key-exchange transcript to help correlate gateway/node logs (this is not derived from the session key).
+`0` for normal logging, `1` for verbose logging. Debug output may include a
+short session ID from each key exchange to help correlate gateway and node
+logs. The ID is derived from the key-exchange transcript, not from the session
+key.
 
 ### `mode`
 
-Either `gateway` or `node`.
+`gateway` or `node`.
 
 ### `network_id`
 
-Base64-encoded 256-bit value used as HKDF salt. Required. Must be identical on the gateway and every node.
-
-- Generate with `./asft -g`.
-- Must be valid base64 for a 256-bit key (exactly 44 characters, no whitespace).
-- Must differ from every peer/link key.
-- Example/placeholder values are rejected.
+Required. Base64-encoded 256-bit value, identical on the gateway and every
+node. Generate with `./asft -g`. It must be valid base64 of exactly 44
+characters with no whitespace, must differ from every link key, and must not
+be an example value.
 
 ### `port`
 
-Serial device and baud rate.
-
-Example forms (Linux):
+Serial device and baud rate, separated by a space:
 
 ```text
-/dev/ttyUSB0 1200
-/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_ABCD1234-if00-port0 1200
+port /dev/ttyUSB0 1200
 ```
 
-When multiple USB serial adapters are connected, device numbers like `ttyUSB*` may not be stable across reboots; prefer stable by-id paths when available. Ensure the process has permission to access the device (on Debian, typically membership in the `dialout` group).
+USB device names such as `ttyUSB0` can change across reboots. Prefer a stable
+path when available:
+
+```text
+port /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_ABCD1234-if00-port0 1200
+```
+
+`port` can also point to a pseudo-terminal device, such as a PTY created by a
+software modem. In that case the baud rate is ignored, but it must still be
+present in the config as a valid baud rate.
 
 ### `retry_timeout` (gateway only)
 
-Seconds to wait for a response before retransmitting a packet.
+Seconds to wait for a reply before resending a packet.
 
 ### `retry_timeout_ping` (gateway only)
 
-Seconds to wait for a pong. If set, overrides `retry_timeout` for ping packets (pings are small and often need less time on slow links).
+Seconds to wait for a pong. If set, this overrides `retry_timeout` for ping
+packets.
 
 ### `retry_timeout_kex` (gateway only)
 
-Seconds to wait for a key exchange response. If set, overrides `retry_timeout` for key exchange packets.
+Seconds to wait for a key-exchange reply. If set, this overrides
+`retry_timeout` for key-exchange packets.
 
 ### `backoff_time_max` (gateway only)
 
-Maximum backoff time in seconds (default: `60`). When a node does not respond or there is nothing to transfer, the gateway uses exponential backoff for that node (starting at 1 second, doubling up to this maximum). Backoff resets when there is useful progress/response as designed; error conditions may set backoff to about half of `backoff_time_max` (see [DESIGN.md](DESIGN.md) for conceptual behavior).
+Maximum backoff in seconds, default `60`. When a node does not reply or has
+nothing to transfer, the gateway waits for that node using exponential backoff:
+starting at 1 second and doubling up to this limit. Backoff resets when the
+node makes progress. Some error responses set the backoff to half of this
+value.
 
 ### `serial_packet_loss` (testing only)
 
-Probability in the range `0.0`–`1.0` to drop received serial frames before processing. Default `0.0`. Intended for testing unreliable links.
+Probability from `0.0` to `1.0` that a received serial frame is dropped before
+processing. Default `0.0`. This is for testing unreliable links.
 
 ### `node` (gateway only)
 
 ```text
-node <label> <base64_256bit_key>
+node <label> <base64_key>
 ```
 
-Defines a peer node: the key must match the node’s `gateway` line for this link. Each `node` entry on the gateway must use a different key and a different label. Labels drive directory names (`to_<label>`, `from_<label>`). Create those directories in the working directory before running.
+Adds a node. The key must match that node's `gateway` key. Each node needs a
+unique label and key. The label determines the `to_<label>` and `from_<label>`
+directory names.
 
 ### `gateway` (node only)
 
 ```text
-gateway <label> <base64_256bit_key>
+gateway <label> <base64_key>
 ```
 
-Defines the gateway for this node: the key must match the gateway’s `node` line for this node. Label drives directory names (`to_<label>`, `from_<label>`). Create those directories in the working directory before running.
-
-## Operational limits and notes (short)
-
-- Default file size limit is **1,000,000 bytes** (as documented in the project overview).
-- Filenames: files whose names begin with a dot are never sent and are rejected on receipt. Names containing `/`, `\`, or control characters are skipped. Only readable regular files are sent; symlinks are ignored.
+Sets the gateway for this node. The key must match the gateway's `node` line
+for this node. The label determines the `to_<label>` and `from_<label>`
+directory names.
